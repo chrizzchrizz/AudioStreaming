@@ -56,4 +56,25 @@ final class AudioPlayerContext {
             stateChanged?(previousPlayerState, newValues.state)
         }
     }
+
+    /// Like `setInternalState(to:)`, but leaves `.pendingNext` in place. Checked and set in one
+    /// step, so a `play` that sets `.pendingNext` meanwhile is not overwritten.
+    func setInternalStateUnlessPendingNext(to state: AudioPlayer.InternalState) {
+        var changed = false
+        playerInternalState.write { current in
+            guard current != .pendingNext, current != state else { return }
+            current = state
+            changed = true
+        }
+        guard changed else { return }
+        let newValues = playerStateAndStopReason(for: state)
+        if let stopReason = newValues.stopReason {
+            self.stopReason.write { $0 = stopReason }
+        }
+        let previousPlayerState = self.state.value
+        if newValues.state != previousPlayerState {
+            self.state.write { $0 = newValues.state }
+            stateChanged?(previousPlayerState, newValues.state)
+        }
+    }
 }
