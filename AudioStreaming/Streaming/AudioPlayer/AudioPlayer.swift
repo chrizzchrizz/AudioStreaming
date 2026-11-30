@@ -463,6 +463,11 @@ open class AudioPlayer {
 
         serializationQueue.sync {
             stopEngine(reason: .userAction)
+            // Cleared here and not on the source queue below: an item played or queued right
+            // after `stop()` is already in the queue when that block runs and must stay there.
+            if clearQueue {
+                self.clearQueue()
+            }
         }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
@@ -473,9 +478,6 @@ open class AudioPlayer {
                 self.processFinishPlaying(entry: playingEntry, with: nil)
             }
 
-            if clearQueue {
-                self.clearQueue()
-            }
             self.playerContext.entriesLock.lock()
             self.playerContext.audioReadingEntry = nil
             self.playerContext.audioPlayingEntry = nil
