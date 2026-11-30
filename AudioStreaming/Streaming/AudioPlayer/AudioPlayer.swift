@@ -454,14 +454,19 @@ open class AudioPlayer {
             reading?.delegate = nil
             reading?.close()
             if let playing = playing {
-                self.processFinishPlaying(entry: playing, with: nil)
+                // When items came after the stop, `play` reset the loop tracking for the new
+                // playback: the stopped entry is not part of it.
+                self.processFinishPlaying(entry: playing, with: nil, recordingForLoop: nothingAdded)
             }
 
-            // After the stopped entry was recorded above. When items came after the stop, `play`
+            // After the stopped entry was recorded above, and under the serialization queue like
+            // the loop handling of the render callback. When items came after the stop, `play`
             // reset the loop tracking itself and a source pass may already have recorded the new
             // item.
             if clearQueue, nothingAdded {
-                self.resetLoopTracking()
+                self.serializationQueue.sync {
+                    self.resetLoopTracking()
+                }
             }
             self.playerContext.entriesLock.lock()
             if reading != nil || current.reading == nil {
@@ -775,10 +780,12 @@ open class AudioPlayer {
         // The state is checked and the entry taken under the serialization queue, where `play`
         // queues its item and sets `.pendingNext`: a `play` in between would otherwise leave its
         // item taken from the queue but not started.
+        // The generation is read in the same step, for the queue clearing below.
         let pending: (isPending: Bool, entry: AudioEntry?, generation: Int) = serializationQueue.sync {
-            guard playerContext.internalState == .pendingNext else { return (false, nil, 0) }
+            let generation = enqueueGeneration.value
+            guard playerContext.internalState == .pendingNext else { return (false, nil, generation) }
             playerContext.setInternalState(to: .waitingForData)
-            return (true, entriesQueue.dequeue(type: .upcoming), enqueueGeneration.value)
+            return (true, entriesQueue.dequeue(type: .upcoming), generation)
         }
 
         if pending.isPending {
@@ -788,7 +795,7 @@ open class AudioPlayer {
                   playingEntry.seekRequest.requested,
                   playingEntry != snapshot.reading
         {
-            let generation = enqueueGeneration.value
+            let generation = pending.generation
             playingEntry.audioStreamState.processedDataFormat = false
             playingEntry.reset()
             if let readingEntry = snapshot.reading {
@@ -894,7 +901,9 @@ open class AudioPlayer {
         }
     }
 
-    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?) {
+    /// - parameter recordingForLoop: Whether a finished entry without a next one is recorded for the
+    ///   loop modes.
+    private func processFinishPlaying(entry: AudioEntry?, with nextEntry: AudioEntry?, recordingForLoop: Bool = true) {
         let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
         guard entry == playingEntry else { 
             return 
@@ -958,7 +967,7 @@ open class AudioPlayer {
             }
         } else {
             // Track the LAST entry (NOT for .all mode - handled in handleLoopingIfNeeded to preserve order)
-            if let entry = entry, !isPlayingSameItemProbablySeek, let url = URL(string: entry.id.id) {
+            if recordingForLoop, let entry = entry, !isPlayingSameItemProbablySeek, let url = URL(string: entry.id.id) {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
