@@ -136,6 +136,33 @@ final class StopThenPlayTests: XCTestCase {
         }
     }
 
+    /// Two skips in quick succession: the second `stop()` and `play(url:)` run while the source
+    /// queue starts the first new item. The item of the second skip must start.
+    func testTwoQuickSkips() throws {
+        let files = try (0 ..< 3).map { _ in try makeToneFile(seconds: 20) }
+        defer { files.forEach { try? FileManager.default.removeItem(at: $0) } }
+        let player = AudioPlayer()
+        let recorder = StartRecorder()
+        player.delegate = recorder
+        defer { player.stop() }
+
+        for round in 0 ..< 20 {
+            player.play(url: files[0])
+            XCTAssertTrue(waitUntil(timeout: 5) { player.state == .playing && player.progress > 0.2 },
+                          "round \(round): did not play, state \(player.state)")
+            player.stop()
+            player.play(url: files[1])
+            // From at once to a few milliseconds: into the start of the first new item.
+            if round % 4 != 0 { usleep(UInt32(round % 4) * 1500) }
+            player.stop()
+            player.play(url: files[2])
+            XCTAssertTrue(waitUntil(timeout: 3) { recorder.started.last == files[2].absoluteString },
+                          "round \(round): the item of the second skip did not start, state \(player.state)")
+            XCTAssertTrue(waitUntil(timeout: 3) { player.state == .playing && player.progress > 0.3 },
+                          "round \(round): the item of the second skip is stuck, state \(player.state)")
+        }
+    }
+
     /// `stop()` without a new item: nothing plays afterwards, also not an item queued before.
     func testStopAloneDropsTheQueue() throws {
         let first = try makeToneFile(seconds: 20)
