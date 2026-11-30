@@ -112,6 +112,30 @@ final class StopThenPlayTests: XCTestCase {
                       "the item played after stop() is stuck, state \(player.state)")
     }
 
+    /// Skips around gapless transitions of short items, so the render callback finishes items while
+    /// `stop()` and `play(url:)` run (run with the thread sanitizer, too). Every new item must start.
+    func testSkipsAroundGaplessTransitions() throws {
+        let files = try (0 ..< 3).map { _ in try makeToneFile(seconds: 1.2) }
+        defer { files.forEach { try? FileManager.default.removeItem(at: $0) } }
+        let player = AudioPlayer()
+        let recorder = StartRecorder()
+        player.delegate = recorder
+        defer { player.stop() }
+
+        for round in 0 ..< 12 {
+            player.play(url: files[0])
+            player.queue(url: files[1])
+            // Around the transition from the first to the second item.
+            _ = waitUntil(timeout: 0.9 + Double(round % 4) * 0.15) { false }
+            player.stop()
+            player.play(url: files[2])
+            XCTAssertTrue(waitUntil(timeout: 3) { recorder.started.last == files[2].absoluteString },
+                          "round \(round): the item played after stop() did not start, state \(player.state)")
+            XCTAssertTrue(waitUntil(timeout: 3) { player.progress > 0.3 },
+                          "round \(round): the item played after stop() is stuck, state \(player.state)")
+        }
+    }
+
     /// `stop()` without a new item: nothing plays afterwards, also not an item queued before.
     func testStopAloneDropsTheQueue() throws {
         let first = try makeToneFile(seconds: 20)
