@@ -216,10 +216,9 @@ open class AudioPlayer {
     
     /// Stores the original queue entries for loop all functionality
     private var originalQueueForLoop: [LoopEntryInfo] = []
-    /// Tracks played entries for loop functionality
-    private var playedEntries: [LoopEntryInfo] = []
-    /// Tracks the current loop iteration (how many times we've looped so far)
-    private var currentLoopIteration: Int = 0
+    /// Tracks played entries and the current loop iteration for loop functionality. Changed on the
+    /// source queue and on the serialization queue (the render callback), so it has its own lock.
+    private let loopTracking = Atomic(LoopTracking())
     /// Counts the calls that add items (`play`, `queue`), so the cleanup of a `stop()` can tell
     /// whether items came after it.
     private let enqueueGeneration = Atomic<Int>(0)
@@ -336,8 +335,7 @@ open class AudioPlayer {
         serializationQueue.sync {
             clearQueue()
             // Reset loop tracking when starting new playback
-            playedEntries.removeAll()
-            currentLoopIteration = 0
+            resetLoopTracking()
             enqueueGeneration.write { $0 += 1 }
             entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             playerContext.setInternalState(to: .pendingNext)
@@ -357,6 +355,8 @@ open class AudioPlayer {
     public func playNextInQueue() {
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
+            // Starts an item, like `play`: the cleanup of an earlier `stop()` must leave it alone.
+            enqueueGeneration.write { $0 += 1 }
             if entriesQueue.count(for: .upcoming) > 0 {
                 playerContext.setInternalState(to: .pendingNext)
             }
@@ -492,7 +492,15 @@ open class AudioPlayer {
             // source pass running during the stop took from the queue. Otherwise only the entries
             // of the stop, while they are still loaded: a source pass queued before the stop may
             // already have started the new item.
-            let nothingAdded = self.enqueueGeneration.value == generation
+            // Checked and cleared in one step under the serialization queue: a `play` right after
+            // the check keeps its item. An item it adds only starts in a later source pass.
+            let nothingAdded: Bool = self.serializationQueue.sync {
+                let nothingAdded = self.enqueueGeneration.value == generation
+                if clearQueue, nothingAdded {
+                    self.clearPendingEntries()
+                }
+                return nothingAdded
+            }
             let reading = nothingAdded || current.reading === stopped.reading ? current.reading : nil
             let playing = nothingAdded || current.playing === stopped.playing ? current.playing : nil
 
@@ -502,12 +510,10 @@ open class AudioPlayer {
                 self.processFinishPlaying(entry: playing, with: nil)
             }
 
-            if clearQueue {
-                if nothingAdded {
-                    self.clearPendingEntries()
-                }
-                // On the source queue, which records played entries, and after the stopped
-                // entry was recorded above.
+            // After the stopped entry was recorded above. When items came after the stop, `play`
+            // reset the loop tracking itself and a source pass may already have recorded the new
+            // item.
+            if clearQueue, nothingAdded {
                 self.resetLoopTracking()
             }
             self.playerContext.entriesLock.lock()
@@ -849,10 +855,17 @@ open class AudioPlayer {
             (reading: playerContext.audioReadingEntry, playing: playerContext.audioPlayingEntry)
         }
 
-        if playerContext.internalState == .pendingNext {
-            let entry = entriesQueue.dequeue(type: .upcoming)
+        // The state is checked and the entry taken under the serialization queue, where `play`
+        // queues its item and sets `.pendingNext`: a `play` in between would otherwise leave its
+        // item taken from the queue but not started.
+        let pending: (isPending: Bool, entry: AudioEntry?) = serializationQueue.sync {
+            guard playerContext.internalState == .pendingNext else { return (false, nil) }
             playerContext.setInternalState(to: .waitingForData)
-            setCurrentReading(entry: entry, startPlaying: true, shouldClearQueue: true)
+            return (true, entriesQueue.dequeue(type: .upcoming))
+        }
+
+        if pending.isPending {
+            setCurrentReading(entry: pending.entry, startPlaying: true, shouldClearQueue: true)
             rendererContext.resetBuffers()
         } else if let playingEntry = snapshot.playing,
                   playingEntry.seekRequest.requested,
@@ -876,12 +889,18 @@ open class AudioPlayer {
             }
 
         } else if snapshot.reading == nil {
-            if entriesQueue.count(for: .upcoming) > 0 {
-                let entry = entriesQueue.dequeue(type: .upcoming)
-                let shouldStartPlaying = snapshot.playing == nil
+            enum Next { case entry(AudioEntry?), pendingMeanwhile, empty }
+            let next: Next = serializationQueue.sync {
+                // A `play` since the check above: the source pass it queued starts its item.
+                guard playerContext.internalState != .pendingNext else { return .pendingMeanwhile }
+                guard entriesQueue.count(for: .upcoming) > 0 else { return .empty }
                 playerContext.setInternalState(to: .waitingForData)
+                return .entry(entriesQueue.dequeue(type: .upcoming))
+            }
+            if case let .entry(entry) = next {
+                let shouldStartPlaying = snapshot.playing == nil
                 setCurrentReading(entry: entry, startPlaying: shouldStartPlaying, shouldClearQueue: false)
-            } else if snapshot.playing == nil {
+            } else if case .empty = next, snapshot.playing == nil {
                 if playerContext.internalState != .stopped {
                     stopEngine(reason: .eof)
                 }
@@ -975,11 +994,7 @@ open class AudioPlayer {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
-                    let alreadyTracked = playedEntries.contains(where: { $0.url == url })
-                    if !alreadyTracked {
-                        let entryInfo = LoopEntryInfo(url: url, headers: [:])
-                        playedEntries.append(entryInfo)
-                    }
+                    loopTracking.write { $0.record(url) }
                 }
             }
             
@@ -1012,11 +1027,7 @@ open class AudioPlayer {
                 
                 // For .all mode, track the STARTING entry to preserve queue order
                 if case .all = loopMode, let url = URL(string: nextEntry.id.id) {
-                    let alreadyTracked = playedEntries.contains(where: { $0.url == url })
-                    if !alreadyTracked {
-                        let entryInfo = LoopEntryInfo(url: url, headers: [:])
-                        playedEntries.append(entryInfo)
-                    }
+                    loopTracking.write { $0.record(url) }
                 }
 
                 notifyDelegateWhenHeard { [weak self] in
@@ -1030,11 +1041,7 @@ open class AudioPlayer {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
-                    let alreadyTracked = playedEntries.contains(where: { $0.url == url })
-                    if !alreadyTracked {
-                        let entryInfo = LoopEntryInfo(url: url, headers: [:])
-                        playedEntries.append(entryInfo)
-                    }
+                    loopTracking.write { $0.record(url) }
                 }
             }
             
@@ -1109,8 +1116,7 @@ open class AudioPlayer {
     }
 
     private func resetLoopTracking() {
-        playedEntries.removeAll()
-        currentLoopIteration = 0
+        loopTracking.write { $0 = LoopTracking() }
     }
 
     /// Signals the packet process
@@ -1135,11 +1141,7 @@ open class AudioPlayer {
         // For .all mode, track the last entry before checking if we should loop
         // This ensures the complete queue is captured for re-queueing
         if case .all = loopMode, let url = URL(string: entry.id.id) {
-            let alreadyTracked = playedEntries.contains(where: { $0.url == url })
-            if !alreadyTracked {
-                let entryInfo = LoopEntryInfo(url: url, headers: [:])
-                playedEntries.append(entryInfo)
-            }
+            loopTracking.write { $0.record(url) }
         }
         
         switch loopMode {
@@ -1148,7 +1150,7 @@ open class AudioPlayer {
             
         case .single(let times):
             // Check if we've reached the loop count limit
-            if let maxLoops = times, maxLoops > 0, currentLoopIteration >= maxLoops {
+            if let maxLoops = times, maxLoops > 0, loopTracking.value.iteration >= maxLoops {
                 processFinishPlaying(entry: entry, with: nil)
                 return
             }
@@ -1159,7 +1161,7 @@ open class AudioPlayer {
             }
             
             // Increment loop iteration
-            currentLoopIteration += 1
+            loopTracking.write { $0.iteration += 1 }
             
             // Re-create the entry and enqueue for playback
             let newEntry = entryProvider.provideAudioEntry(url: url, headers: [:])
@@ -1170,19 +1172,21 @@ open class AudioPlayer {
             // Check if we're at the end of all entries (nothing in queue)
             if entriesQueue.count(for: .upcoming) == 0 && entriesQueue.count(for: .buffering) == 0 {
                 // Check if we've reached the loop count limit
-                if let maxLoops = times, maxLoops > 0, currentLoopIteration >= maxLoops {
+                if let maxLoops = times, maxLoops > 0, loopTracking.value.iteration >= maxLoops {
                     processFinishPlaying(entry: entry, with: nil)
                     return
                 }
                 
                 // Increment loop iteration
-                currentLoopIteration += 1
+                loopTracking.write { $0.iteration += 1 }
 
-                // Make a copy of playedEntries to re-queue
-                let entriesToRequeue = playedEntries
-                
-                // Clear played entries BEFORE re-queueing to prevent duplicate tracking
-                playedEntries.removeAll()
+                // Take the played entries to re-queue, clearing them BEFORE re-queueing to prevent
+                // duplicate tracking
+                var entriesToRequeue: [LoopEntryInfo] = []
+                loopTracking.write {
+                    entriesToRequeue = $0.played
+                    $0.played.removeAll()
+                }
                 
                 // Re-create all played entries and enqueue as upcoming
                 for entryInfo in entriesToRequeue {
