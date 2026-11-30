@@ -80,4 +80,57 @@ final class StopThenPlayTests: XCTestCase {
                           "round \(round): the item played after stop() is stuck, state \(player.state)")
         }
     }
+
+    /// A source pass that was queued before `stop()` (e.g. for incoming stream data) runs before
+    /// the stop's cleanup and already starts the new item; the cleanup must leave it alone.
+    func testPlayAfterStopWithASourcePassQueuedBefore() throws {
+        let first = try makeToneFile(seconds: 20)
+        let second = try makeToneFile(seconds: 20)
+        defer {
+            try? FileManager.default.removeItem(at: first)
+            try? FileManager.default.removeItem(at: second)
+        }
+        let player = AudioPlayer()
+        let recorder = StartRecorder()
+        player.delegate = recorder
+        defer { player.stop() }
+
+        player.play(url: first)
+        XCTAssertTrue(waitUntil(timeout: 5) { player.state == .playing && player.progress > 0.5 })
+
+        // Hold the source queue so the order of the blocks queued below is fixed.
+        let hold = DispatchSemaphore(value: 0)
+        player.sourceQueue.async { hold.wait() }
+        player.playNextInQueue() // queues a source pass, the queue being empty changes nothing else
+        player.stop()
+        player.play(url: second)
+        hold.signal()
+
+        XCTAssertTrue(waitUntil(timeout: 3) { recorder.started.last == second.absoluteString },
+                      "the item played after stop() did not start, state \(player.state)")
+        XCTAssertTrue(waitUntil(timeout: 3) { player.state == .playing && player.progress > 0.5 },
+                      "the item played after stop() is stuck, state \(player.state)")
+    }
+
+    /// `stop()` without a new item: nothing plays afterwards, also not an item queued before.
+    func testStopAloneDropsTheQueue() throws {
+        let first = try makeToneFile(seconds: 20)
+        let second = try makeToneFile(seconds: 20)
+        defer {
+            try? FileManager.default.removeItem(at: first)
+            try? FileManager.default.removeItem(at: second)
+        }
+        let player = AudioPlayer()
+        let recorder = StartRecorder()
+        player.delegate = recorder
+
+        player.play(url: first)
+        player.queue(url: second)
+        XCTAssertTrue(waitUntil(timeout: 5) { player.state == .playing && player.progress > 0.5 })
+        player.stop()
+        _ = waitUntil(timeout: 1.5) { false }
+
+        XCTAssertEqual(player.state, .stopped)
+        XCTAssertFalse(recorder.started.contains(second.absoluteString))
+    }
 }

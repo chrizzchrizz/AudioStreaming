@@ -220,6 +220,9 @@ open class AudioPlayer {
     private var playedEntries: [LoopEntryInfo] = []
     /// Tracks the current loop iteration (how many times we've looped so far)
     private var currentLoopIteration: Int = 0
+    /// Counts the calls that add items (`play`, `queue`), so the cleanup of a `stop()` can tell
+    /// whether items came after it.
+    private let enqueueGeneration = Atomic<Int>(0)
 
     public init(configuration: AudioPlayerConfiguration = .default,
                 clientCertificateProvider: ClientCertificateProvider? = nil) {
@@ -335,6 +338,7 @@ open class AudioPlayer {
             // Reset loop tracking when starting new playback
             playedEntries.removeAll()
             currentLoopIteration = 0
+            enqueueGeneration.write { $0 += 1 }
             entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             playerContext.setInternalState(to: .pendingNext)
             do {
@@ -428,6 +432,7 @@ open class AudioPlayer {
     /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
     public func queue(urls: [URL], headers: [String: String]) {
         serializationQueue.sync {
+            enqueueGeneration.write { $0 += 1 }
             for url in urls {
                 let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
                 audioEntry.delegate = self
@@ -442,6 +447,7 @@ open class AudioPlayer {
 
     private func queue(audioEntry: AudioEntry, after afterUrl: URL? = nil) {
         serializationQueue.sync {
+            enqueueGeneration.write { $0 += 1 }
             audioEntry.delegate = self
             if let afterUrl = afterUrl {
                 if let afterUrlEntry = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == afterUrl.absoluteString }) {
@@ -461,26 +467,58 @@ open class AudioPlayer {
     public func stop(clearQueue: Bool = true) {
         guard playerContext.internalState != .stopped else { return }
 
+        var generation = 0
+        var stopped: (reading: AudioEntry?, playing: AudioEntry?) = (nil, nil)
         serializationQueue.sync {
             stopEngine(reason: .userAction)
-            // Cleared here and not on the source queue below: an item played or queued right
-            // after `stop()` is already in the queue when that block runs and must stay there.
+            generation = enqueueGeneration.value
+            stopped = playerContext.entriesLock.withLock {
+                (playerContext.audioReadingEntry, playerContext.audioPlayingEntry)
+            }
+            // Dropped here and not in the cleanup on the source queue below: an item played or
+            // queued right after `stop()` is in the queue by the time the cleanup runs and must
+            // stay there.
             if clearQueue {
-                self.clearQueue()
+                clearPendingEntries()
             }
         }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
             guard let self = self else { return }
-            self.playerContext.audioReadingEntry?.delegate = nil
-            self.playerContext.audioReadingEntry?.close()
-            if let playingEntry = self.playerContext.audioPlayingEntry {
-                self.processFinishPlaying(entry: playingEntry, with: nil)
+            let current = self.playerContext.entriesLock.withLock {
+                (reading: self.playerContext.audioReadingEntry, playing: self.playerContext.audioPlayingEntry)
+            }
+            // Nothing added since the stop: everything still loaded goes, also an entry that a
+            // source pass running during the stop took from the queue. Otherwise only the entries
+            // of the stop, while they are still loaded: a source pass queued before the stop may
+            // already have started the new item.
+            let nothingAdded = self.enqueueGeneration.value == generation
+            let reading = nothingAdded || current.reading === stopped.reading ? current.reading : nil
+            let playing = nothingAdded || current.playing === stopped.playing ? current.playing : nil
+
+            reading?.delegate = nil
+            reading?.close()
+            if let playing = playing {
+                self.processFinishPlaying(entry: playing, with: nil)
             }
 
+            if clearQueue {
+                if nothingAdded {
+                    self.clearPendingEntries()
+                }
+                // On the source queue, which records played entries, and after the stopped
+                // entry was recorded above.
+                self.resetLoopTracking()
+            }
             self.playerContext.entriesLock.lock()
-            self.playerContext.audioReadingEntry = nil
-            self.playerContext.audioPlayingEntry = nil
+            if reading != nil || current.reading == nil {
+                self.playerContext.audioReadingEntry = nil
+            }
+            if playing != nil || current.playing == nil {
+                self.playerContext.audioPlayingEntry = nil
+            }
+            // The renderer output was flushed by the stop or by the new item: nothing of an
+            // earlier entry is heard any more.
             self.previousPlayingEntry = nil
             self.playerContext.entriesLock.unlock()
 
@@ -1054,16 +1092,25 @@ open class AudioPlayer {
 
     /// Clears pending queues and informs the delegate
     private func clearQueue() {
+        clearPendingEntries()
+        resetLoopTracking()
+    }
+
+    /// Clears the pending queues (they have their own lock) and informs the delegate
+    private func clearPendingEntries() {
         let pendingItems = entriesQueue.pendingEntriesId()
         entriesQueue.removeAll()
-        playedEntries.removeAll()
-        currentLoopIteration = 0
         if !pendingItems.isEmpty {
             asyncOnMain { [weak self] in
                 guard let self = self else { return }
                 self.delegate?.audioPlayerDidCancel(player: self, queuedItems: pendingItems)
             }
         }
+    }
+
+    private func resetLoopTracking() {
+        playedEntries.removeAll()
+        currentLoopIteration = 0
     }
 
     /// Signals the packet process
