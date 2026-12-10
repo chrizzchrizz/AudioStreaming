@@ -106,6 +106,29 @@ class AudioEntry {
         source === self.source
     }
 
+    /// The average bitrate of the packets read so far, in bits per second: their mean size over
+    /// the packet duration. Unlike `calculatedBitrate()` it ignores the bitrate a file header
+    /// states and returns nil instead of a guess: until more than
+    /// `estimationMinPacketsPreferred` packets were read, and for formats read without packet
+    /// descriptions (PCM), and for Ogg.
+    func measuredBitRate() -> Double? {
+        // The Vorbis processor keeps the decoded PCM format and counts PCM frames as packets.
+        guard audioFileHint != kAudioFileOggType else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        let packets = processedPacketsState
+        guard packetDuration > 0, packets.count > estimationMinPacketsPreferred else { return nil }
+        return Double(packets.sizeTotal) / Double(packets.count) / packetDuration * 8
+    }
+
+    /// The format of the entry's audio data, e.g. `kAudioFormatMPEG4AAC`; nil before it was read,
+    /// and for Ogg, whose processor keeps only the decoded PCM format.
+    var formatID: AudioFormatID? {
+        guard audioFileHint != kAudioFileOggType else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        let formatID = audioStreamFormat.mFormatID
+        return formatID == 0 ? nil : formatID
+    }
+
     func calculatedBitrate() -> Double {
         lock.lock(); defer { lock.unlock() }
         if let explicitBitRate = audioStreamState.bitRate, explicitBitRate > 0 {
