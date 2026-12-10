@@ -44,6 +44,10 @@ class AudioEntry {
 
     var audioStreamFormat = AudioStreamBasicDescription()
 
+    /// Set (under `lock`) by the Vorbis processor, which keeps the decoded PCM format in
+    /// `audioStreamFormat` and counts PCM frames as packets
+    var isDecodedByVorbisProcessor = false
+
     /// Hold the seek time, if a seek was requested
     var seekTime: Double
 
@@ -112,9 +116,8 @@ class AudioEntry {
     /// `estimationMinPacketsPreferred` packets were read, and for formats read without packet
     /// descriptions (PCM), and for Ogg.
     func measuredBitRate() -> Double? {
-        // The Vorbis processor keeps the decoded PCM format and counts PCM frames as packets.
-        guard audioFileHint != kAudioFileOggType else { return nil }
         lock.lock(); defer { lock.unlock() }
+        guard !isDecodedByVorbisProcessor else { return nil }
         let packets = processedPacketsState
         guard packetDuration > 0, packets.count > estimationMinPacketsPreferred else { return nil }
         return Double(packets.sizeTotal) / Double(packets.count) / packetDuration * 8
@@ -123,8 +126,8 @@ class AudioEntry {
     /// The format of the entry's audio data, e.g. `kAudioFormatMPEG4AAC`; nil before it was read,
     /// and for Ogg, whose processor keeps only the decoded PCM format.
     var formatID: AudioFormatID? {
-        guard audioFileHint != kAudioFileOggType else { return nil }
         lock.lock(); defer { lock.unlock() }
+        guard !isDecodedByVorbisProcessor else { return nil }
         let formatID = audioStreamFormat.mFormatID
         return formatID == 0 ? nil : formatID
     }
