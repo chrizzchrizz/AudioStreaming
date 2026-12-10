@@ -111,6 +111,14 @@ open class AudioPlayer {
         return (entry, max(0, entry.progress - unheard))
     }
 
+    /// Format and measured bitrate of the entry being heard; nil while none is. Useful when the
+    /// format is not known in advance, such as for a stream a server converts.
+    public var playingStreamInfo: AudioStreamInfo? {
+        guard playerContext.internalState != .pendingNext else { return nil }
+        guard let entry = heardPosition()?.entry else { return nil }
+        return AudioStreamInfo(entryId: entry.id, formatID: entry.formatID, measuredBitRate: entry.measuredBitRate())
+    }
+
     /// The number of audio frames that have been played
     public var framesPlayed: Int {
         guard playerContext.internalState != .pendingNext else { return 0 }
