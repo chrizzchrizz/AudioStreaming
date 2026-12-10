@@ -78,9 +78,8 @@ class AudioEntryTests: XCTestCase {
 
     func test_Ogg_Reports_Neither_Format_Nor_BitRate() {
         // the Vorbis processor stores the decoded PCM format and counts PCM frames
-        let source = FixedLengthSource(length: 0)
-        source.audioFileHint = kAudioFileOggType
-        let entry = AudioEntry(source: source, entryId: AudioEntryId(id: "ogg"), outputAudioFormat: AVAudioFormat())
+        let entry = audioEntry(length: 0)
+        entry.isDecodedByVorbisProcessor = true
         entry.packetDuration = 1.0 / 44100
         entry.audioStreamFormat.mFormatID = kAudioFormatLinearPCM
         entry.processedPacketsState.count = 1000
@@ -103,7 +102,7 @@ private final class FixedLengthSource: CoreAudioStreamSource {
     let position = 0
     let length: Int
     weak var delegate: AudioStreamSourceDelegate?
-    var audioFileHint: AudioFileTypeID = kAudioFileMP3Type
+    let audioFileHint: AudioFileTypeID = kAudioFileMP3Type
     let underlyingQueue = DispatchQueue(label: "audio-entry-tests")
 
     init(length: Int) { self.length = length }

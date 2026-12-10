@@ -261,6 +261,7 @@ final class OggVorbisStreamProcessor {
         
         // Store the format in the entry
         entry.audioStreamFormat = asbd
+        entry.isDecodedByVorbisProcessor = true
         entry.sampleRate = Float(vfDecoder.sampleRate)
         entry.packetDuration = Double(1) / Double(vfDecoder.sampleRate)
         
