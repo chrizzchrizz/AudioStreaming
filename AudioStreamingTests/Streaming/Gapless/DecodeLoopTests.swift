@@ -27,4 +27,13 @@ final class DecodeLoopTests: XCTestCase {
     func testResampledFramesAreNotLostWhenTheBufferIsNearlyFull() throws {
         try assertNoFramesLost("aac-48k.m4a")
     }
+
+    func testOggVorbisFramesAreNotLostWhenTheBufferIsNearlyFull() throws {
+        try assertNoFramesLost("vorbis-10s.ogg")
+    }
+
+    /// Resampled up: every decoded block becomes more output frames than input frames
+    func testUpsampledOggVorbisFramesAreNotLostWhenTheBufferIsNearlyFull() throws {
+        try assertNoFramesLost("vorbis-22k.ogg")
+    }
 }

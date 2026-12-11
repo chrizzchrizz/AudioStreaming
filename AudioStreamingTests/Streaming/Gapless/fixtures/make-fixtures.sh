@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates the gapless fixtures. Needs macOS (afconvert), ffmpeg and lame.
+# Regenerates the gapless fixtures. Needs macOS (afconvert), ffmpeg, lame and oggenc.
 #
 # Every file encodes the same 1 s stereo chirp (left 200 Hz rising by 900 Hz/s,
 # right 300 Hz rising by 700 Hz/s, amplitude 0.5), which the tests rebuild in
@@ -20,6 +20,7 @@ trap 'rm -rf "$work"' EXIT
 
 chirp 44100 0 1 "$work/ref.wav"
 chirp 48000 0 1 "$work/ref48.wav"
+chirp 44100 0 10 "$work/ref10s.wav"
 chirp 44100 0 0.6 "$work/a.wav"
 chirp 44100 0.6 0.4 "$work/b.wav"
 
@@ -46,3 +47,14 @@ afconvert -f m4af -d aac -b 128000 "$work/a.wav" join-a.m4a
 afconvert -f m4af -d aac -b 128000 "$work/b.wav" join-b.m4a
 lame --silent -b 128 "$work/a.wav" join-a.mp3
 lame --silent -b 128 "$work/b.wav" join-b.mp3
+
+# Ogg Vorbis (oggenc from vorbis-tools): the 1 s file is shorter than the 16 KB the processor
+# waits for before it opens the stream, the 10 s one ends in pages shorter than its decode step
+oggenc --quiet -q 4 -o vorbis.ogg "$work/ref.wav"
+oggenc --quiet -q 4 -o vorbis-10s.ogg "$work/ref10s.wav"
+# 22.05 kHz, so the decoder resamples it up to the 44.1 kHz output (a slower chirp that stays
+# below its Nyquist frequency)
+ffmpeg -v error -y -f lavfi \
+    -i "aevalsrc=0.5*sin(2*PI*(200+400*t)*t)|0.5*sin(2*PI*(300+300*t)*t):s=22050:d=10" \
+    -c:a pcm_s16le "$work/ref22k.wav"
+oggenc --quiet -q 4 -o vorbis-22k.ogg "$work/ref22k.wav"

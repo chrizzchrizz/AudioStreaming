@@ -252,7 +252,10 @@ final class AudioFileStreamProcessor {
     ///
     /// Call it before the entry's last queued frame is set.
     func finishStream() {
-        if isProcessingOggVorbis { return }
+        if isProcessingOggVorbis {
+            oggVorbisProcessor.finishStream()
+            return
+        }
         let flushStatus = flushRemainingPackets()
         if flushStatus != noErr {
             Logger.debug("Failed to flush remaining packets at EOF: \(flushStatus)", category: .generic)
