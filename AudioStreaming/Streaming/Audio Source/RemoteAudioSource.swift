@@ -38,6 +38,8 @@ public class RemoteAudioSource: AudioStreamSource {
     private let httpMethod: String?
     private let httpBody: Data?
     private let networkingClient: NetworkingClient
+    /// Guarded by `receiveStateLock`: opened on the network queue (after the probe), closed on
+    /// the player's queue
     private var streamRequest: NetworkDataStream?
 
     private var additionalRequestHeaders: [String: String]
@@ -79,6 +81,9 @@ public class RemoteAudioSource: AudioStreamSource {
     private var hasReceivedAnyData = false
     /// Checks the current stream request for a gap in its data
     private var dataGapTimer: DispatchSourceTimer?
+    /// The open `bytes=0-1` request before the stream request. Whoever takes it out (its own
+    /// answer or `close()`) cancels it and removes it from the client, once.
+    private var probeRequest: NetworkDataStream?
     /// See `dataGapTimeoutInterval`
     private let dataGapTimeout: TimeInterval
 
@@ -178,14 +183,15 @@ public class RemoteAudioSource: AudioStreamSource {
 
     public func close() {
         stopDataGapWatch()
+        cancelProbe()
         retrierTimeout.cancel()
         streamOperationQueue.isSuspended = false
         streamOperationQueue.cancelAllOperations()
-        if let streamTask = streamRequest {
-            streamTask.cancel()
-            networkingClient.remove(task: streamTask)
+        let streamTask = receiveStateLock.withLock { () -> NetworkDataStream? in
+            defer { streamRequest = nil }
+            return streamRequest
         }
-        streamRequest = nil
+        if let streamTask { endOnNetworkQueue(streamTask) }
     }
 
     public func seek(at offset: Int) {
@@ -257,11 +263,14 @@ public class RemoteAudioSource: AudioStreamSource {
     /// Starts watching a new stream request: once it has delivered data, a gap of `dataGapTimeout`
     /// counts as a failed request. Before its first data only URLSession's timeout applies. The
     /// timer runs on the network queue, where the request's own failures are handled too.
-    /// - Returns: The request's generation, which its events carry
-    private func startDataGapWatch() -> Int {
+    /// - Parameter expected: The generation the open belongs to (an open after the probe); if
+    ///   `close()` advanced it meanwhile, nothing is started
+    /// - Returns: The request's generation, or nil when the source was closed meanwhile
+    private func startDataGapWatch(ifCurrent expected: Int? = nil) -> Int? {
         let interval = min(1, dataGapTimeout / 4)
         let timer = DispatchSource.makeTimerSource(queue: networkingClient.networkQueue)
-        let (generation, previous) = receiveStateLock.withLock { () -> (Int, DispatchSourceTimer?) in
+        let started = receiveStateLock.withLock { () -> (Int, DispatchSourceTimer?)? in
+            if let expected, expected != requestGeneration { return nil }
             requestGeneration += 1
             let previous = dataGapTimer
             dataGapTimer = timer
@@ -269,6 +278,7 @@ public class RemoteAudioSource: AudioStreamSource {
             lastDataReceivedAt = .now()
             return (requestGeneration, previous)
         }
+        guard let (generation, previous) = started else { return nil }
         previous?.cancel()
         timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in
@@ -331,12 +341,12 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private func performOpen(seek seekOffset: Int) {
         if seekOffset == 0 {
-            initialRequest { [weak self] in
+            initialRequest { [weak self] generation in
                 guard let self else { return }
                 if self.parsedHeaderOutput?.isMp4 == true {
-                    self.handleMp4Files()
+                    self.handleMp4Files(generation: generation)
                 } else {
-                    self.doPerfomOpen(seek: 0)
+                    self.doPerfomOpen(seek: 0, ifCurrent: generation)
                 }
             }
         } else {
@@ -349,52 +359,129 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func doPerfomOpen(seek seekOffset: Int) {
+    /// - Parameter expected: For an open that follows the probe (on the network queue): the
+    ///   generation it belongs to. A `close()` in between wins and nothing opens.
+    private func doPerfomOpen(seek seekOffset: Int, ifCurrent expected: Int? = nil) {
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
-        let generation = startDataGapWatch()
+        guard let generation = startDataGapWatch(ifCurrent: expected) else { return }
         let request = networkingClient.stream(request: urlRequest)
-            .responseStream { [weak self] event in
-                guard let self = self else { return }
-                self.watchEvent(event, generation: generation)
-                self.handleResponse(event: event)
-            }
-        streamRequest = request
-        request.resume()
+        request.responseStream { [weak self, unowned request] event in
+            guard let self = self else { return }
+            // `close()` cancels on the network queue later: events of the closed request already
+            // queued there must not reach a source that was reopened meanwhile
+            guard self.receiveStateLock.withLock(body: { self.streamRequest === request }) else { return }
+            self.watchEvent(event, generation: generation)
+            self.handleResponse(event: event)
+        }
+        let isCurrent = receiveStateLock.withLock { () -> Bool in
+            guard generation == requestGeneration else { return false }
+            streamRequest = request
+            return true
+        }
+        guard isCurrent else {
+            // Closed while it was set up: it never started
+            endOnNetworkQueue(request)
+            return
+        }
+        // On the network queue, like the cancel of `close()`, so the two run in order
+        networkingClient.networkQueue.async { request.resume() }
 
         metadataStreamProcessor.delegate = self
     }
 
-    private func initialRequest(completion: @escaping () -> Void) {
+    /// - Parameter completion: Called with the probe's generation when it answered with a usable
+    ///   status, on the network queue
+    private func initialRequest(completion: @escaping (Int) -> Void) {
         let urlRequest = fetchUrlForPartialContent(with: url)
         let task: NetworkDataStream = networkingClient.stream(request: urlRequest)
+        // `close()` (a seek, a skip or a reconnect) advances the generation: an answer after it
+        // must not open the stream of a source that was closed
+        let generation = receiveStateLock.withLock { () -> Int in
+            probeRequest = task
+            return requestGeneration
+        }
         task.responseStream { [weak self] event in
+            guard let self else { return }
             switch event {
             case let .response(urlResponse):
-                self?.parseResponseHeader(response: urlResponse)
-                task.cancel()
-                completion()
+                guard self.takeProbe(task, ifCurrent: generation) else { return }
+                // An error status was reported to the delegate already: open nothing
+                guard self.parseResponseHeader(response: urlResponse) else { return }
+                completion(generation)
             case let .stream(.failure(error)):
+                guard self.takeProbe(task, ifCurrent: generation) else { return }
                 // Every reconnect starts with this request, so its failure must reach the retry path.
-                self?.handleFailedStreamEvent(error: error)
-            default:
+                self.handleFailedStreamEvent(error: error)
+            case .complete:
+                // Ended without an answer header: nothing was opened, so retry as on a failure
+                guard self.takeProbe(task, ifCurrent: generation) else { return }
+                self.handleFailedStreamEvent(error: URLError(.zeroByteResource))
+            case .stream(.success):
                 break
             }
         }.resume()
     }
 
-    private func handleMp4Files() {
+    /// Takes the probe out, cancels it and removes it from the client.
+    /// - Returns: Whether it was still the open probe of the current generation; an answer of a
+    ///   probe that was taken out already (by `close()`) is ignored
+    private func takeProbe(_ task: NetworkDataStream, ifCurrent generation: Int) -> Bool {
+        let (taken, isCurrent) = receiveStateLock.withLock { () -> (Bool, Bool) in
+            guard probeRequest === task else { return (false, false) }
+            probeRequest = nil
+            return (true, generation == requestGeneration)
+        }
+        // Taken out by `close()` already, which cancelled and removed it
+        guard taken else { return false }
+        // Runs in the probe's own callback, on the network queue
+        task.cancel()
+        networkingClient.remove(task: task)
+        return isCurrent
+    }
+
+    /// Cancels the open probe, if any (`close()`)
+    private func cancelProbe() {
+        let task = receiveStateLock.withLock { () -> NetworkDataStream? in
+            defer { probeRequest = nil }
+            return probeRequest
+        }
+        guard let task else { return }
+        endOnNetworkQueue(task)
+    }
+
+    /// Cancels a request and removes it from the client on the network queue, where its events
+    /// are read: `NetworkDataStream` is not safe to cancel from another thread
+    private func endOnNetworkQueue(_ task: NetworkDataStream) {
+        let networkingClient = networkingClient
+        networkingClient.networkQueue.async {
+            task.cancel()
+            networkingClient.remove(task: task)
+        }
+    }
+
+    private func handleMp4Files(generation: Int) {
         mp4Restructure.optimizeIfNeeded { [weak self] result in
             guard let self else { return }
+            // Closed while the restructure ran (a skip or seek): open nothing
+            guard self.receiveStateLock.withLock(body: { generation == self.requestGeneration }) else { return }
             switch result {
             case let .success(value):
                 if let value {
-                    self.addStreamOperation {
-                        let audioCount = self.processAudio(data: value.initialData)
-                        self.relativePosition += audioCount
+                    // Checked and enqueued in one locked step: `close()` advances the generation
+                    // before it cancels the queued operations, so a close either comes first and
+                    // nothing is queued, or comes after and cancels it
+                    let isCurrent = self.receiveStateLock.withLock { () -> Bool in
+                        guard generation == self.requestGeneration else { return false }
+                        self.addStreamOperation {
+                            let audioCount = self.processAudio(data: value.initialData)
+                            self.relativePosition += audioCount
+                        }
+                        return true
                     }
-                    self.doPerfomOpen(seek: value.mdatOffset)
+                    guard isCurrent else { return }
+                    self.doPerfomOpen(seek: value.mdatOffset, ifCurrent: generation)
                 } else {
-                    self.doPerfomOpen(seek: 0)
+                    self.doPerfomOpen(seek: 0, ifCurrent: generation)
                 }
             case let .failure(failure):
                 self.delegate?.errorOccurred(source: self, error: failure)
@@ -505,16 +592,17 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func parseResponseHeader(response: HTTPURLResponse?) {
-        guard let response = response else { return }
+    /// - Returns: Whether the status is usable; an unusable one was reported to the delegate
+    @discardableResult
+    private func parseResponseHeader(response: HTTPURLResponse?) -> Bool {
+        guard let response = response else { return true }
         let httpStatusCode = response.statusCode
         let parser = HTTPHeaderParser()
         parsedHeaderOutput = parser.parse(input: response)
 
         if parsedHeaderOutput == nil {
             shouldTryParsingIcycastHeaders = true
-            checkHTTP(statusCode: httpStatusCode)
-            return
+            return checkHTTP(statusCode: httpStatusCode)
         }
 
         if httpStatusCode == 206 {
@@ -527,20 +615,25 @@ public class RemoteAudioSource: AudioStreamSource {
         if let metadataStep = parsedHeaderOutput?.metadataStep {
             metadataStreamProcessor.metadataAvailable(step: metadataStep)
         }
-        checkHTTP(statusCode: httpStatusCode)
+        return checkHTTP(statusCode: httpStatusCode)
     }
 
-    private func checkHTTP(statusCode: Int) {
+    /// - Returns: Whether the status is usable; an unusable one is reported to the delegate
+    @discardableResult
+    private func checkHTTP(statusCode: Int) -> Bool {
         // check for error
         if statusCode == 416 { // range not satisfied error
             if length >= 0 { seekOffset = length }
             delegate?.endOfFileOccurred(source: self)
+            return false
         } else if statusCode >= 300 {
             delegate?.errorOccurred(
                 source: self,
                 error: NetworkError.serverError
             )
+            return false
         }
+        return true
     }
 
     private func buildUrlRequest(with url: URL, seekIfNeeded seekOffset: Int) -> URLRequest {
