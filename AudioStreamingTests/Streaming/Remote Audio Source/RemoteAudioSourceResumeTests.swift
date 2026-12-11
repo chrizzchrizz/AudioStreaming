@@ -38,6 +38,75 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
         XCTAssertEqual(received, first.prefix(40000) + second)
     }
 
+    /// A seek without range support reads the file from its start again and delivers it from the target
+    func testSeekWithoutRangeSupportDeliversTheFileFromTheTarget() throws {
+        let payload = Self.randomData(count: 100_000)
+        server = try NoRangeHTTPServer { _ in payload }
+        server.stallFirstStreamAfter = 20000
+        let (source, delegate, queue) = try openStalledSource(stalledAfter: 20000)
+        delegate.finished = expectation(description: "end of file")
+
+        queue.async { source.seek(at: 60000) }
+
+        wait(for: [delegate.finished!], timeout: 10)
+        XCTAssertEqual(server.streamRequestCount, 2)
+        XCTAssertEqual(delegate.data, payload.prefix(20000) + payload.suffix(from: 60000))
+        queue.sync {
+            XCTAssertEqual(source.position, payload.count)
+            source.close()
+        }
+    }
+
+    func testSeekToANegativeOffsetReportsAnError() throws {
+        let payload = Self.randomData(count: 100_000)
+        server = try NoRangeHTTPServer { _ in payload }
+        server.stallFirstStreamAfter = 20000
+        let (source, delegate, queue) = try openStalledSource(stalledAfter: 20000)
+        delegate.expectsErrors = true
+        delegate.failed = expectation(description: "cannot seek")
+
+        queue.async { source.seek(at: -100) }
+
+        wait(for: [delegate.failed!], timeout: 5)
+        XCTAssertEqual(server.streamRequestCount, 1)
+        queue.sync { source.close() }
+    }
+
+    /// The player waits for data at the target: different content cannot provide it
+    func testSeekToContentThatDiffersReportsAnError() throws {
+        let first = Self.randomData(count: 100_000)
+        let second = Self.randomData(count: 100_000)
+        server = try NoRangeHTTPServer { index in index == 0 ? first : second }
+        server.stallFirstStreamAfter = 20000
+        let (source, delegate, queue) = try openStalledSource(stalledAfter: 20000)
+        delegate.expectsErrors = true
+        delegate.failed = expectation(description: "cannot seek")
+
+        queue.async { source.seek(at: 60000) }
+
+        wait(for: [delegate.failed!], timeout: 5)
+        queue.sync { source.close() }
+        XCTAssertEqual(delegate.data, first.prefix(20000))
+    }
+
+    /// A seek before the server's range support is known asks for the range once the probe tells
+    func testSeekAsksForTheRangeWhenTheServerSupportsItAfterAll() throws {
+        let payload = Self.randomData(count: 100_000)
+        server = try NoRangeHTTPServer { _ in payload }
+        server.stallFirstStreamAfter = 20000
+        server.supportsRangesAfterFirstStream = true
+        let (source, delegate, queue) = try openStalledSource(stalledAfter: 20000)
+        delegate.finished = expectation(description: "end of file")
+
+        queue.async { source.seek(at: 60000) }
+
+        wait(for: [delegate.finished!], timeout: 10)
+        XCTAssertEqual(delegate.data, payload.prefix(20000) + payload.suffix(from: 60000))
+        XCTAssertEqual(server.streamRequestCount, 1, "read the file from its start again")
+        XCTAssertTrue(server.rangeHeaders.contains("bytes=60000-"), "ranges: \(server.rangeHeaders)")
+        queue.sync { source.close() }
+    }
+
     func testSlowFirstResponseIsNotAGap() throws {
         // A server converting the file answers late; the gap timeout must not apply before data arrived
         let payload = Self.randomData(count: 100_000)
@@ -156,6 +225,25 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
                           dataGapTimeout: dataGapTimeout)
     }
 
+    /// Opens a source on `server`, whose first stream stalls, and waits for the bytes before the stall
+    private func openStalledSource(stalledAfter count: Int) throws
+        -> (RemoteAudioSource, CollectingSourceDelegate, DispatchQueue)
+    {
+        try server.start()
+        networking = NetworkingClient()
+        let queue = DispatchQueue(label: "remote.audio.source.test")
+        let source = makeSource(queue: queue, dataGapTimeout: RemoteAudioSource.dataGapTimeoutInterval)
+        let delegate = CollectingSourceDelegate()
+        source.delegate = delegate
+        queue.async { source.seek(at: 0) }
+        let deadline = Date().addingTimeInterval(5)
+        while delegate.data.count < count, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(delegate.data.count, count)
+        return (source, delegate, queue)
+    }
+
     private enum Phase { case beforeOpen, afterEnd }
 
     private func readStream(dataGapTimeout: TimeInterval = RemoteAudioSource.dataGapTimeoutInterval,
@@ -245,6 +333,11 @@ private final class NoRangeHTTPServer {
     var responseDelay: TimeInterval = 0
     /// Connections kept open on purpose
     private var heldConnections = [NWConnection]()
+    /// Once the first audio stream was requested, answer range requests with 206 and the range
+    var supportsRangesAfterFirstStream = false
+    /// Changed on the server's queue; read it through `rangeHeaders`
+    private var receivedRanges = [String]()
+    var rangeHeaders: [String] { queue.sync { receivedRanges } }
 
     init(bodyForStreamRequest: @escaping (Int) -> Data) throws {
         self.bodyForStreamRequest = bodyForStreamRequest
@@ -278,12 +371,24 @@ private final class NoRangeHTTPServer {
         connection.start(queue: queue)
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] request, _, _, _ in
             guard let self, let request else { return }
-            let isRangeRequest = String(decoding: request, as: UTF8.self).lowercased().contains("\r\nrange:")
+            let text = String(decoding: request, as: UTF8.self)
+            let isRangeRequest = text.lowercased().contains("\r\nrange:")
             var body = self.bodyForStreamRequest(self.streamRequests)
+            var status = self.status
+            if isRangeRequest, let line = text.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range:") }) {
+                let range = line.dropFirst("range:".count).trimmingCharacters(in: .whitespaces)
+                self.receivedRanges.append(range)
+                if self.supportsRangesAfterFirstStream, self.streamRequests > 0,
+                   let bounds = Self.bounds(of: range, count: body.count)
+                {
+                    body = body.subdata(in: bounds)
+                    status = "206 Partial Content"
+                }
+            }
             if !isRangeRequest {
                 self.streamRequests += 1
             }
-            let header = "HTTP/1.1 \(self.status)\r\n"
+            let header = "HTTP/1.1 \(status)\r\n"
                 + "Content-Type: audio/mpeg\r\n"
                 + "Content-Length: \(body.count)\r\n"
                 + "Cache-Control: no-cache\r\n"
@@ -301,5 +406,14 @@ private final class NoRangeHTTPServer {
                                 completion: .contentProcessed { _ in if !stalls { connection.cancel() } })
             }
         }
+    }
+
+    /// `bytes=a-b` or `bytes=a-`
+    private static func bounds(of range: String, count: Int) -> Range<Int>? {
+        guard range.hasPrefix("bytes=") else { return nil }
+        let parts = range.dropFirst("bytes=".count).split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2, let lower = Int(parts[0]), lower < count else { return nil }
+        let upper = Int(parts[1]).map { min($0, count - 1) } ?? count - 1
+        return lower ..< upper + 1
     }
 }

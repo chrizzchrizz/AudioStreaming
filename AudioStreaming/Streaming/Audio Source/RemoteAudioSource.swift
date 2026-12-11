@@ -10,6 +10,10 @@ import Network
 
 enum RemoteAudioSourceError: Error {
     case mp4NotSeekable
+    /// A seek the server cannot serve: no range support, and the stream cannot be read from its
+    /// start again up to the target (Icecast metadata, a restructured mp4, an invalid offset, or
+    /// different content than before)
+    case cannotSeek
 }
 
 public class RemoteAudioSource: AudioStreamSource {
@@ -108,8 +112,13 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private struct ResumeSkip {
         let bytesToSkip: Int
+        /// A seek, not a resume: the player waits for the data at `bytesToSkip`
+        var isSeek = false
         var received = 0
     }
+    /// The target of a seek turned into a skip; with range support after all (the probe of the
+    /// reopen answered 206), it is opened with a range request instead. Read on the network queue.
+    private var seekBySkippingTarget: Int?
 
     init(networking: NetworkingClient,
          metadataStreamSource: MetadataStreamSource,
@@ -159,7 +168,8 @@ public class RemoteAudioSource: AudioStreamSource {
         let metadataProcessor = MetadataStreamProcessor(parser: metadataParser.eraseToAnyParser())
         let netStatusProvider = NetStatusService(network: NWPathMonitor())
         let icyheaderProcessor = IcycastHeadersProcessor()
-        let retrierTimeout = Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil)
+        // On the source's queue, where the player calls it too: the retry reopens the source
+        let retrierTimeout = Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: underlyingQueue)
         self.init(networking: networking,
                   metadataStreamSource: metadataProcessor,
                   icycastHeadersProcessor: icyheaderProcessor,
@@ -218,13 +228,33 @@ public class RemoteAudioSource: AudioStreamSource {
     private func reopen(at offset: Int, skipping bytesToSkip: Int) {
         close()
 
+        var offset = offset
+        var bytesToSkip = bytesToSkip
+        var isSeek = false
+        if !supportsSeek, offset != 0 {
+            // Without range support the server only sends the file from its start: read it from
+            // there and drop the bytes before the target. Opening nothing would leave the player
+            // waiting for data that never comes, so a seek that cannot be served is an error.
+            guard offset > 0, canSkip(to: offset) else {
+                receiveStateLock.withLock {
+                    isSkippingReadBytes = false
+                    seekBySkippingTarget = nil
+                }
+                resumeSkip = nil
+                delegate?.errorOccurred(source: self, error: RemoteAudioSourceError.cannotSeek)
+                return
+            }
+            bytesToSkip = offset
+            offset = 0
+            isSeek = true
+        }
+
         relativePosition = bytesToSkip
         seekOffset = offset
-        resumeSkip = bytesToSkip > 0 ? ResumeSkip(bytesToSkip: bytesToSkip) : nil
-        receiveStateLock.withLock { isSkippingReadBytes = bytesToSkip > 0 }
-
-        if !supportsSeek, offset != 0 {
-            return
+        resumeSkip = bytesToSkip > 0 ? ResumeSkip(bytesToSkip: bytesToSkip, isSeek: isSeek) : nil
+        receiveStateLock.withLock {
+            isSkippingReadBytes = bytesToSkip > 0
+            seekBySkippingTarget = isSeek ? bytesToSkip : nil
         }
 
         mp4Restructure.clear()
@@ -249,16 +279,20 @@ public class RemoteAudioSource: AudioStreamSource {
         netStatusService.start { [weak self] connection in
             guard let self = self else { return }
             guard connection.isConnected else { return }
-            // A new path: the delays grown on the old one do not apply
-            if self.waitingForNetwork {
-                self.retrierTimeout.reset()
-                self.reopenAtCurrentPosition()
-                self.waitingForNetwork = false
-            } else if self.isStreamStalled {
-                // The path changed (new cell, interface or address) while no data arrived:
-                // the open connection is most likely dead, so reopen it instead of waiting for the timeout
-                self.retrierTimeout.reset()
-                self.reopenAtCurrentPosition()
+            // On the source's queue, where the player and the retrier reopen it too
+            self.underlyingQueue.async { [weak self] in
+                guard let self else { return }
+                // A new path: the delays grown on the old one do not apply
+                if self.waitingForNetwork {
+                    self.retrierTimeout.reset()
+                    self.reopenAtCurrentPosition()
+                    self.waitingForNetwork = false
+                } else if self.isStreamStalled {
+                    // The path changed (new cell, interface or address) while no data arrived:
+                    // the open connection is most likely dead, so reopen it instead of waiting for the timeout
+                    self.retrierTimeout.reset()
+                    self.reopenAtCurrentPosition()
+                }
             }
         }
     }
@@ -379,6 +413,16 @@ public class RemoteAudioSource: AudioStreamSource {
         if seekOffset == 0 {
             initialRequest { [weak self] generation in
                 guard let self else { return }
+                if self.supportsSeek, let target = self.receiveStateLock.withLock(body: { self.seekBySkippingTarget }) {
+                    // The server supports ranges after all: ask for the target instead of
+                    // reading everything before it. On the source's queue, like every reopen.
+                    self.underlyingQueue.async {
+                        let isCurrent = self.receiveStateLock.withLock { generation == self.requestGeneration }
+                        guard isCurrent else { return }
+                        self.reopen(at: target, skipping: 0)
+                    }
+                    return
+                }
                 if self.parsedHeaderOutput?.isMp4 == true {
                     self.handleMp4Files(generation: generation)
                 } else {
@@ -588,6 +632,13 @@ public class RemoteAudioSource: AudioStreamSource {
             let count = min(compareEnd - skip.received, data.count)
             let expected = streamHead.subdata(in: skip.received ..< skip.received + count)
             if Data(data.prefix(count)) != expected {
+                if skip.isSeek {
+                    // The player waits for data at the target, which this stream cannot provide
+                    resumeSkip = nil
+                    close()
+                    delegate?.errorOccurred(source: self, error: RemoteAudioSourceError.cannotSeek)
+                    return nil
+                }
                 // Different content (e.g. a live stream): play the new stream from its start
                 resumeSkip = nil
                 relativePosition = 0
@@ -734,11 +785,18 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private var canResumeBySkipping: Bool {
-        position > 0
-            && !metadataStreamProcessor.canProcessMetadata
+        position > 0 && canSkip(to: position)
+    }
+
+    /// Whether the stream can be read from its start again up to `offset`, for a resume and a seek
+    /// alike: bytes from the start of the response are bytes of the file (no Icecast metadata or
+    /// headers in between, no restructured mp4), and enough of its start is kept to check that the
+    /// server sends the same content again.
+    private func canSkip(to offset: Int) -> Bool {
+        !metadataStreamProcessor.canProcessMetadata
             && !shouldTryParsingIcycastHeaders
             && !mp4Restructure.dataOptimized
-            && streamHead.count >= min(position, Self.streamHeadLength)
+            && streamHead.count >= min(offset, Self.streamHeadLength)
     }
 
     // MARK: - Network Stream Operation Queue
