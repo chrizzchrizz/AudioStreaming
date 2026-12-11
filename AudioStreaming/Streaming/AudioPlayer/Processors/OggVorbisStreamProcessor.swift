@@ -208,15 +208,21 @@ final class OggVorbisStreamProcessor {
                 continue
             }
             
-            let status = decodeAndFillBuffer()
-            if status != noErr {
+            switch decodeAndFillBuffer() {
+            case .decoded:
+                consecutiveNoFrames = 0
+                totalDecoded += 1
+            case .needsData:
+                // A page is not complete yet: wait for the next data instead of filling the gap
+                break decodeLoop
+            case .hole:
+                // libvorbisfile goes on after a gap or a damaged page
                 consecutiveNoFrames += 1
                 if consecutiveNoFrames >= 3 {
                     break decodeLoop
                 }
-            } else {
-                consecutiveNoFrames = 0
-                totalDecoded += 1
+            case .stop:
+                break decodeLoop
             }
         }
         
@@ -227,24 +233,34 @@ final class OggVorbisStreamProcessor {
         return noErr
     }
     
+    private enum DecodeResult {
+        /// Frames were decoded and written
+        case decoded
+        /// Nothing to decode yet (an incomplete page), or the end once `markEOF()` was called
+        case needsData
+        /// A gap or a damaged page; decoding can go on after it
+        case hole
+        /// A seek, a stop or a new entry: decode nothing more now
+        case stop
+    }
+
     /// Decode audio and fill the renderer buffer
-    /// - Returns: noErr if frames were decoded, otherwise an error/no-data status
-    private func decodeAndFillBuffer() -> OSStatus {
+    private func decodeAndFillBuffer() -> DecodeResult {
         guard let pcmBuffer = pcmBuffer else { 
-            return OSStatus(-1)
+            return .stop
         }
         
         let framesRead = vfDecoder.readFrames(into: pcmBuffer, frameCount: frameCount)
-        
-        if framesRead <= 0 {
-            return OSStatus(-1)
+        if framesRead == 0 {
+            return .needsData
+        }
+        if framesRead < 0 {
+            return .hole
         }
         
         pcmBuffer.frameLength = UInt32(framesRead)
-        processDecodedAudio(pcmBuffer: pcmBuffer, framesRead: framesRead)
         totalFramesProcessed += framesRead
-        
-        return noErr
+        return processDecodedAudio(pcmBuffer: pcmBuffer, framesRead: framesRead) ? .decoded : .stop
     }
     
     // MARK: - Audio Format Setup
@@ -313,70 +329,22 @@ final class OggVorbisStreamProcessor {
     /// - Parameters:
     ///   - pcmBuffer: The PCM buffer containing decoded audio
     ///   - framesRead: Number of frames read
-    private func processDecodedAudio(pcmBuffer: AVAudioPCMBuffer, framesRead: Int) {
-        guard let entry = playerContext.audioReadingEntry,
-              let converter = audioConverter else { return }
+    /// - Returns: false when decoding has to stop (a seek, a stop or a new entry)
+    private func processDecodedAudio(pcmBuffer: AVAudioPCMBuffer, framesRead: Int) -> Bool {
+        guard playerContext.audioReadingEntry != nil,
+              let converter = audioConverter else { return false }
         
         // Set the input buffer's frame length
         pcmBuffer.frameLength = UInt32(framesRead)
         
-        // Create output buffer with converter's output format
+        // Room for all the frames the input becomes at the output rate: a smaller buffer leaves
+        // input unused, and the next read overwrites it
+        let ratio = converter.outputFormat.sampleRate / converter.inputFormat.sampleRate
+        let capacity = AVAudioFrameCount((Double(framesRead) * ratio).rounded(.up)) + 64
         guard let outputBuffer = AVAudioPCMBuffer(
             pcmFormat: converter.outputFormat,
-            frameCapacity: UInt32(framesRead)
-        ) else { return }
-        
-        // Process through AudioConverter
-        rendererContext.lock.lock()
-        let bufferContext = rendererContext.bufferContext
-        let used = bufferContext.frameUsedCount
-        let totalFrames = bufferContext.totalFrameCount
-        let end = (bufferContext.frameStartIndex + bufferContext.frameUsedCount) % bufferContext.totalFrameCount
-        rendererContext.lock.unlock()
-        
-        guard used <= totalFrames else {
-            return
-        }
-        
-        var framesLeft = totalFrames - used
-        
-        // Wait for buffer space if needed
-        if framesLeft == 0 {
-            while true {
-                rendererContext.lock.lock()
-                let currentUsed = rendererContext.bufferContext.frameUsedCount
-                let currentTotal = rendererContext.bufferContext.totalFrameCount
-                rendererContext.lock.unlock()
-                
-                if currentUsed > currentTotal {
-                    return
-                }
-                
-                framesLeft = currentTotal - currentUsed
-                if framesLeft > 0 {
-                    break
-                }
-                
-                if playerContext.internalState == .disposed
-                    || playerContext.internalState == .pendingNext
-                    || playerContext.internalState == .stopped {
-                    return
-                }
-                
-                if let playingEntry = playerContext.audioPlayingEntry,
-                   playingEntry.seekRequest.requested, playingEntry.calculatedBitrate() > 0 {
-                    processorCallback?(.processSource)
-                    if rendererContext.waiting.value {
-                        rendererContext.packetsSemaphore.signal()
-                    }
-                    return
-                }
-                
-                rendererContext.waiting.write { $0 = true }
-                rendererContext.packetsSemaphore.wait()
-                rendererContext.waiting.write { $0 = false }
-            }
-        }
+            frameCapacity: capacity
+        ) else { return false }
         
         var error: NSError?
         var inputConsumed = false
@@ -392,7 +360,106 @@ final class OggVorbisStreamProcessor {
         }
         
         guard status != .error, outputBuffer.frameLength > 0 else {
-            return
+            // The resampler may keep a short block to itself until more input comes
+            return status != .error
+        }
+        return write(outputBuffer)
+    }
+
+    /// The stream has ended: decodes what is left. The decode loop waits for 4 KB of new data, so
+    /// without this the last pages (about half a second) are never played. Also opens a file
+    /// shorter than the 16 KB the format waits for, and drains the converter.
+    func finishStream() {
+        guard isInitialized, let entry = playerContext.audioReadingEntry else { return }
+        vfDecoder.markEOF()
+        if !entry.audioStreamState.processedDataFormat {
+            do { try vfDecoder.openIfNeeded() } catch { return }
+            guard vfDecoder.sampleRate > 0, vfDecoder.channels > 0 else { return }
+            setupAudioFormat()
+            if pcmBuffer == nil, let processingFormat = vfDecoder.processingFormat {
+                pcmBuffer = AVAudioPCMBuffer(pcmFormat: processingFormat, frameCapacity: UInt32(frameCount))
+            }
+            guard entry.audioStreamState.processedDataFormat else { return }
+        }
+        // `readFrames` returns 0 at the end now that the end is marked; a hole is skipped
+        var holes = 0
+        decodeLoop: while !isStopping {
+            switch decodeAndFillBuffer() {
+            case .decoded:
+                holes = 0
+            case .hole:
+                holes += 1
+                if holes >= 8 { break decodeLoop }
+            case .needsData:
+                break decodeLoop
+            case .stop:
+                return
+            }
+        }
+        drainConverter()
+        if rendererContext.waiting.value {
+            rendererContext.packetsSemaphore.signal()
+        }
+    }
+
+    private var isStopping: Bool {
+        playerContext.internalState == .disposed
+            || playerContext.internalState == .pendingNext
+            || playerContext.internalState == .stopped
+    }
+
+    /// Writes the frames the converter still holds after its last input (resampler latency)
+    private func drainConverter() {
+        guard let converter = audioConverter else { return }
+        while !isStopping {
+            guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: converter.outputFormat,
+                                                      frameCapacity: UInt32(frameCount)) else { return }
+            var error: NSError?
+            let status = converter.convert(to: outputBuffer, error: &error) { _, outStatus in
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            guard status != .error, outputBuffer.frameLength > 0 else { break }
+            guard write(outputBuffer) else { break }
+        }
+        converter.reset()
+    }
+
+    /// Copies converted frames into the renderer's ring buffer, waiting until all of them fit:
+    /// copying only what fits would drop the rest.
+    /// - Returns: false when nothing was written because decoding has to stop (a seek, a stop or
+    ///   a new entry); the callers then stop decoding as well
+    @discardableResult
+    private func write(_ outputBuffer: AVAudioPCMBuffer) -> Bool {
+        let needed = outputBuffer.frameLength
+        while true {
+            rendererContext.lock.lock()
+            let currentUsed = rendererContext.bufferContext.frameUsedCount
+            let currentTotal = rendererContext.bufferContext.totalFrameCount
+            rendererContext.lock.unlock()
+            
+            if currentUsed > currentTotal {
+                return false
+            }
+            // A block larger than the whole buffer cannot wait for room: copy what fits
+            if currentTotal - currentUsed >= min(needed, currentTotal) {
+                break
+            }
+            if isStopping {
+                return false
+            }
+            if let playingEntry = playerContext.audioPlayingEntry,
+               playingEntry.seekRequest.requested, playingEntry.calculatedBitrate() > 0 {
+                processorCallback?(.processSource)
+                if rendererContext.waiting.value {
+                    rendererContext.packetsSemaphore.signal()
+                }
+                return false
+            }
+            
+            rendererContext.waiting.write { $0 = true }
+            rendererContext.packetsSemaphore.wait()
+            rendererContext.waiting.write { $0 = false }
         }
         
         rendererContext.lock.lock()
@@ -404,9 +471,9 @@ final class OggVorbisStreamProcessor {
         
         // Calculate actual space available
         let actualFramesLeft = totalFrameCount - currentUsed
-        let framesToCopy = min(UInt32(outputBuffer.frameLength), actualFramesLeft)
+        let framesToCopy = min(needed, actualFramesLeft)
         
-        guard let sourceData = outputBuffer.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: UInt8.self) else { return }
+        guard let sourceData = outputBuffer.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: UInt8.self) else { return false }
         let bytesPerFrame = Int(rendererContext.bufferContext.sizeInBytes)
         let destData = rendererContext.audioBuffer.mData?.assumingMemoryBound(to: UInt8.self)
         
@@ -435,6 +502,7 @@ final class OggVorbisStreamProcessor {
         
         fillUsedFrames(framesCount: framesToCopy)
         updateProcessedPackets(inNumberPackets: framesToCopy)
+        return true
     }
     
     /// Process a seek request

@@ -39,6 +39,7 @@ enum GaplessFixture {
         case "mp3": return kAudioFileMP3Type
         case "aac": return kAudioFileAAC_ADTSType
         case "flac": return kAudioFileFLACType
+        case "ogg": return kAudioFileOggType
         default: return 0
         }
     }
