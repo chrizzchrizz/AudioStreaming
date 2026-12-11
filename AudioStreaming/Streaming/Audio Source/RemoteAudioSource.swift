@@ -22,6 +22,9 @@ public class RemoteAudioSource: AudioStreamSource {
     static let dataGapTimeoutInterval: TimeInterval = 15
     /// A stream that has not received data for this long is reopened when the network path changes.
     static let stallIntervalForPathChange: TimeInterval = 2
+    /// A request that has delivered data for this long counts as recovered: the retry delays start over.
+    /// Longer than `dataGapTimeoutInterval`, so a server that keeps stalling keeps its grown delay.
+    static let retryBackoffResetInterval: TimeInterval = 30
 
     public weak var delegate: AudioStreamSourceDelegate?
 
@@ -77,6 +80,13 @@ public class RemoteAudioSource: AudioStreamSource {
     private var requestGeneration = 0
     /// The current stream request has delivered data: from then on `dataGapTimeout` applies
     private var hasReceivedData = false
+    /// When the current stream request delivered its first data; reset with `hasReceivedData`
+    private var firstDataReceivedAt: DispatchTime?
+    /// The current stream request has reset the retry delays already
+    private var hasResetRetryBackoff = false
+    /// A resume without range support is still dropping bytes the player has read: data that
+    /// arrives meanwhile does not count towards `retryBackoffResetInterval`
+    private var isSkippingReadBytes = false
     /// The source has received audio data: later requests are reconnects and get `dataGapTimeout`
     private var hasReceivedAnyData = false
     /// Checks the current stream request for a gap in its data
@@ -86,6 +96,8 @@ public class RemoteAudioSource: AudioStreamSource {
     private var probeRequest: NetworkDataStream?
     /// See `dataGapTimeoutInterval`
     private let dataGapTimeout: TimeInterval
+    /// See `retryBackoffResetInterval`
+    private let retryBackoffResetInterval: TimeInterval
 
     /// Length of the stream start kept to check that a reopened stream delivers the same content
     static let streamHeadLength = 4096
@@ -109,10 +121,12 @@ public class RemoteAudioSource: AudioStreamSource {
          httpBody: Data?,
          underlyingQueue: DispatchQueue,
          httpHeaders: [String: String],
-         dataGapTimeout: TimeInterval = RemoteAudioSource.dataGapTimeoutInterval)
+         dataGapTimeout: TimeInterval = RemoteAudioSource.dataGapTimeoutInterval,
+         retryBackoffResetInterval: TimeInterval = RemoteAudioSource.retryBackoffResetInterval)
     {
         networkingClient = networking
         self.dataGapTimeout = dataGapTimeout
+        self.retryBackoffResetInterval = retryBackoffResetInterval
         metadataStreamProcessor = metadataStreamSource
         self.url = url
         self.httpMethod = httpMethod
@@ -194,7 +208,9 @@ public class RemoteAudioSource: AudioStreamSource {
         if let streamTask { endOnNetworkQueue(streamTask) }
     }
 
+    /// A seek by the player: a new position, so the retry delays start over
     public func seek(at offset: Int) {
+        retrierTimeout.reset()
         reopen(at: offset, skipping: 0)
     }
 
@@ -205,13 +221,13 @@ public class RemoteAudioSource: AudioStreamSource {
         relativePosition = bytesToSkip
         seekOffset = offset
         resumeSkip = bytesToSkip > 0 ? ResumeSkip(bytesToSkip: bytesToSkip) : nil
+        receiveStateLock.withLock { isSkippingReadBytes = bytesToSkip > 0 }
 
         if !supportsSeek, offset != 0 {
             return
         }
 
         mp4Restructure.clear()
-        retrierTimeout.cancel()
         metadataStreamProcessor.reset()
         icycastHeadersProcessor.reset()
         shouldTryParsingIcycastHeaders = false
@@ -233,12 +249,15 @@ public class RemoteAudioSource: AudioStreamSource {
         netStatusService.start { [weak self] connection in
             guard let self = self else { return }
             guard connection.isConnected else { return }
+            // A new path: the delays grown on the old one do not apply
             if self.waitingForNetwork {
+                self.retrierTimeout.reset()
                 self.reopenAtCurrentPosition()
                 self.waitingForNetwork = false
             } else if self.isStreamStalled {
                 // The path changed (new cell, interface or address) while no data arrived:
                 // the open connection is most likely dead, so reopen it instead of waiting for the timeout
+                self.retrierTimeout.reset()
                 self.reopenAtCurrentPosition()
             }
         }
@@ -275,6 +294,8 @@ public class RemoteAudioSource: AudioStreamSource {
             let previous = dataGapTimer
             dataGapTimer = timer
             hasReceivedData = false
+            firstDataReceivedAt = nil
+            hasResetRetryBackoff = false
             lastDataReceivedAt = .now()
             return (requestGeneration, previous)
         }
@@ -300,6 +321,8 @@ public class RemoteAudioSource: AudioStreamSource {
             let timer = dataGapTimer
             dataGapTimer = nil
             hasReceivedData = false
+            firstDataReceivedAt = nil
+            hasResetRetryBackoff = false
             lastDataReceivedAt = nil
             return (true, timer)
         }
@@ -323,19 +346,32 @@ public class RemoteAudioSource: AudioStreamSource {
     /// Updates the watch for an event of the request of `generation`, if it is still the current one
     private func watchEvent(_ event: NetworkDataStream.ResponseEvent, generation: Int) {
         var ended = false
+        var recovered = false
         receiveStateLock.withLock {
             guard generation == requestGeneration else { return }
             switch event {
             case .response:
                 lastDataReceivedAt = .now()
             case .stream(.success):
-                lastDataReceivedAt = .now()
+                let now = DispatchTime.now()
+                lastDataReceivedAt = now
                 hasReceivedData = true
                 hasReceivedAnyData = true
+                guard !isSkippingReadBytes else { return }
+                guard let firstDataReceivedAt else {
+                    firstDataReceivedAt = now
+                    return
+                }
+                let elapsed = Double(now.uptimeNanoseconds - firstDataReceivedAt.uptimeNanoseconds) / Double(NSEC_PER_SEC)
+                if !hasResetRetryBackoff, elapsed >= retryBackoffResetInterval {
+                    hasResetRetryBackoff = true
+                    recovered = true
+                }
             case .stream(.failure), .complete:
                 ended = true
             }
         }
+        if recovered { retrierTimeout.reset() }
         if ended { stopDataGapWatch(ifCurrent: generation) }
     }
 
@@ -534,6 +570,8 @@ public class RemoteAudioSource: AudioStreamSource {
                 return
             }
             guard let unreadData = self.dropAlreadyReadBytes(of: audioData) else { return }
+            // Data for the player again (the skip is done, or the content differed)
+            self.receiveStateLock.withLock { self.isSkippingReadBytes = false }
             self.recordStreamHead(unreadData)
             let audioCount = self.processAudio(data: unreadData)
             self.relativePosition += audioCount
@@ -683,14 +721,15 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     /// Reopens the stream after a network failure or stall, continuing where the player stopped reading
+    /// A reconnect, not a seek: the retry delays keep growing
     private func reopenAtCurrentPosition() {
         if supportsSeek {
-            seek(at: position)
+            reopen(at: position, skipping: 0)
         } else if canResumeBySkipping {
             // Without range support the stream starts over: drop the bytes already read
             reopen(at: 0, skipping: position)
         } else {
-            seek(at: 0)
+            reopen(at: 0, skipping: 0)
         }
     }
 

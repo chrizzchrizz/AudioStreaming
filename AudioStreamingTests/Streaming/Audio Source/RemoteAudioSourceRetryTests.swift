@@ -29,23 +29,36 @@ final class RemoteAudioSourceRetryTests: XCTestCase {
         delegate = SourceDelegateSpy(onData: { data in
             if data.contains(DroppingStreamServer.laterStreamByte) { resumed.fulfill() }
         })
-        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/live.mp3"))
-        source = RemoteAudioSource(networking: NetworkingClient(),
-                                   metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
-                                   icycastHeadersProcessor: IcycastHeadersProcessor(),
-                                   netStatusProvider: ConnectedNetStatusProvider(),
-                                   retrier: Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil),
-                                   url: url,
-                                   httpMethod: nil,
-                                   httpBody: nil,
-                                   underlyingQueue: DispatchQueue(label: "remote.audio.source.retry.tests"),
-                                   httpHeaders: [:])
+        let retrier = Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil)
+        source = try makeSource(retrier: retrier)
         source.delegate = delegate
 
         source.seek(at: 0)
 
         wait(for: [resumed], timeout: 10)
         XCTAssertGreaterThan(server.refusedConnections, 0, "the first reconnect was expected to fail")
+        // The reconnects close the source, which must not start the delays over
+        guard case let .nanoseconds(next) = retrier.nextInterval else { return XCTFail("unexpected interval") }
+        XCTAssertGreaterThanOrEqual(next, 3 * Int(NSEC_PER_SEC), "the retry delay did not grow across reconnects")
+
+        // A seek by the player is a new position: the delays start over. The server has no range
+        // support, so a seek past 0 opens no request that could fail and raise the delay again.
+        source.seek(at: 1)
+        XCTAssertEqual(retrier.nextInterval, .nanoseconds(Int(NSEC_PER_SEC)))
+    }
+
+    private func makeSource(retrier: Retrier) throws -> RemoteAudioSource {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/live.mp3"))
+        return RemoteAudioSource(networking: NetworkingClient(),
+                                 metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
+                                 icycastHeadersProcessor: IcycastHeadersProcessor(),
+                                 netStatusProvider: ConnectedNetStatusProvider(),
+                                 retrier: retrier,
+                                 url: url,
+                                 httpMethod: nil,
+                                 httpBody: nil,
+                                 underlyingQueue: DispatchQueue(label: "remote.audio.source.retry.tests"),
+                                 httpHeaders: [:])
     }
 }
 
