@@ -67,7 +67,94 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
         XCTAssertEqual(received, payload)
     }
 
+    func testCloseDuringTheProbeOpensNoStream() throws {
+        // A skip while the bytes=0-1 request waits: its late answer must not open the stream
+        let payload = Self.randomData(count: 10000)
+        server = try NoRangeHTTPServer { _ in payload }
+        server.responseDelay = 0.5
+        try server.start()
+        networking = NetworkingClient()
+        let queue = DispatchQueue(label: "remote.audio.source.test")
+        let source = makeSource(queue: queue, dataGapTimeout: RemoteAudioSource.dataGapTimeoutInterval)
+        let delegate = CollectingSourceDelegate()
+        source.delegate = delegate
+        queue.sync { source.seek(at: 0) }
+        XCTAssertFalse(networking.tasksLock.withLock { networking.tasks.isEmpty })
+        queue.sync { source.close() }
+        XCTAssertTrue(tasksAreEmpty())
+
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(server.streamRequestCount, 0)
+        XCTAssertTrue(delegate.data.isEmpty)
+        XCTAssertTrue(tasksAreEmpty())
+    }
+
+    func testNoDataArrivesAfterClose() throws {
+        // Chunks of the old request already queued on the network queue must not reach the source
+        let payload = Self.randomData(count: 8_000_000)
+        server = try NoRangeHTTPServer { _ in payload }
+        try server.start()
+        networking = NetworkingClient()
+        let queue = DispatchQueue(label: "remote.audio.source.test")
+        let source = makeSource(queue: queue, dataGapTimeout: RemoteAudioSource.dataGapTimeoutInterval)
+        let delegate = CollectingSourceDelegate()
+        source.delegate = delegate
+        queue.sync { source.seek(at: 0) }
+        let deadline = Date().addingTimeInterval(5)
+        while delegate.data.isEmpty, Date() < deadline { Thread.sleep(forTimeInterval: 0.001) }
+        XCTAssertFalse(delegate.data.isEmpty)
+        let countAtClose = queue.sync { () -> Int in
+            source.close()
+            return delegate.data.count
+        }
+        Thread.sleep(forTimeInterval: 0.5)
+        queue.sync {}
+
+        XCTAssertEqual(delegate.data.count, countAtClose)
+        XCTAssertLessThan(countAtClose, payload.count)
+    }
+
+    func testAnErrorAnswerToTheProbeOpensNoStream() throws {
+        server = try NoRangeHTTPServer { _ in Data() }
+        server.status = "500 Internal Server Error"
+        try server.start()
+        networking = NetworkingClient()
+        let queue = DispatchQueue(label: "remote.audio.source.test")
+        let source = makeSource(queue: queue, dataGapTimeout: RemoteAudioSource.dataGapTimeoutInterval)
+        let delegate = CollectingSourceDelegate()
+        delegate.expectsErrors = true
+        delegate.failed = expectation(description: "error")
+        source.delegate = delegate
+        queue.sync { source.seek(at: 0) }
+        wait(for: [delegate.failed!], timeout: 5)
+        Thread.sleep(forTimeInterval: 0.3)
+        queue.sync { source.close() }
+
+        XCTAssertEqual(server.streamRequestCount, 0)
+        XCTAssertTrue(tasksAreEmpty())
+    }
+
+    /// The client's task map, once the cancels `close()` sent to the network queue ran
+    private func tasksAreEmpty() -> Bool {
+        networking.networkQueue.sync {}
+        return networking.tasksLock.withLock { networking.tasks.isEmpty }
+    }
+
     // MARK: - Helpers
+
+    private func makeSource(queue: DispatchQueue, dataGapTimeout: TimeInterval) -> RemoteAudioSource {
+        RemoteAudioSource(networking: networking,
+                          metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
+                          icycastHeadersProcessor: IcycastHeadersProcessor(),
+                          netStatusProvider: ConnectedNetStatusProvider(),
+                          retrier: Retrier(interval: .milliseconds(100), maxInterval: 1, underlyingQueue: nil),
+                          url: URL(string: "http://127.0.0.1:\(server.port)/song.mp3")!,
+                          httpMethod: nil,
+                          httpBody: nil,
+                          underlyingQueue: queue,
+                          httpHeaders: [:],
+                          dataGapTimeout: dataGapTimeout)
+    }
 
     private enum Phase { case beforeOpen, afterEnd }
 
@@ -95,7 +182,9 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
         queue.async { source.seek(at: 0) }
         wait(for: [delegate.finished!], timeout: 10)
         inspect(source, .afterEnd)
-        source.close()
+        queue.sync { source.close() }
+        // Every request, the probes of the reconnects included, is gone from the client
+        XCTAssertTrue(tasksAreEmpty())
         return delegate.data
     }
 
@@ -115,6 +204,8 @@ private final class CollectingSourceDelegate: AudioStreamSourceDelegate {
     private let lock = UnfairLock()
     private var _data = Data()
     var finished: XCTestExpectation?
+    var failed: XCTestExpectation?
+    var expectsErrors = false
 
     var data: Data { lock.withLock { _data } }
 
@@ -123,7 +214,9 @@ private final class CollectingSourceDelegate: AudioStreamSourceDelegate {
     }
 
     func errorOccurred(source _: CoreAudioStreamSource, error: Error) {
-        XCTFail("unexpected error: \(error)")
+        guard expectsErrors else { return XCTFail("unexpected error: \(error)") }
+        failed?.fulfill()
+        failed = nil
     }
 
     func endOfFileOccurred(source _: CoreAudioStreamSource) {
@@ -140,7 +233,11 @@ private final class NoRangeHTTPServer {
     private let queue = DispatchQueue(label: "no.range.http.server")
     private let bodyForStreamRequest: (Int) -> Data
     private(set) var port: UInt16 = 0
-    private(set) var streamRequestCount = 0
+    /// Changed on the server's queue; read it through `streamRequestCount`
+    private var streamRequests = 0
+    var streamRequestCount: Int { queue.sync { streamRequests } }
+    /// The status line of every answer
+    var status = "200 OK"
     var cutFirstStreamAfter: Int?
     /// The first audio stream sends this many bytes, then nothing more, without closing
     var stallFirstStreamAfter: Int?
@@ -182,19 +279,19 @@ private final class NoRangeHTTPServer {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] request, _, _, _ in
             guard let self, let request else { return }
             let isRangeRequest = String(decoding: request, as: UTF8.self).lowercased().contains("\r\nrange:")
-            var body = self.bodyForStreamRequest(self.streamRequestCount)
+            var body = self.bodyForStreamRequest(self.streamRequests)
             if !isRangeRequest {
-                self.streamRequestCount += 1
+                self.streamRequests += 1
             }
-            let header = "HTTP/1.1 200 OK\r\n"
+            let header = "HTTP/1.1 \(self.status)\r\n"
                 + "Content-Type: audio/mpeg\r\n"
                 + "Content-Length: \(body.count)\r\n"
                 + "Cache-Control: no-cache\r\n"
                 + "Connection: close\r\n\r\n"
-            if !isRangeRequest, self.streamRequestCount == 1, let cut = self.cutFirstStreamAfter {
+            if !isRangeRequest, self.streamRequests == 1, let cut = self.cutFirstStreamAfter {
                 body = body.prefix(cut)
             }
-            let stalls = !isRangeRequest && self.streamRequestCount == 1 && self.stallFirstStreamAfter != nil
+            let stalls = !isRangeRequest && self.streamRequests == 1 && self.stallFirstStreamAfter != nil
             if stalls, let stall = self.stallFirstStreamAfter {
                 body = body.prefix(stall)
                 self.heldConnections.append(connection)
