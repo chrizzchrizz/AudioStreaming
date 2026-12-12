@@ -364,3 +364,84 @@ extension PlayerLifecycleTests {
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
     }
 }
+
+/// A queue change after the renderer output rendered a blend ahead: it renders it again from the
+/// tail it kept.
+extension PlayerLifecycleSampleBufferTests {
+    private func playIntoRenderedBlend() throws -> (AudioPlayer, PlayerEventRecorder, start: Date, next: URL) {
+        let first = try makeToneFile(seconds: 8)
+        let next = try makeToneFile(seconds: 2)
+        let player = AudioPlayer(configuration: AudioPlayerConfiguration(bufferSizeInSeconds: 10).with(outputMode: outputMode))
+        player.volume = 0
+        let recorder = PlayerEventRecorder()
+        player.delegate = recorder
+        player.play(url: first, headers: [:], options: AudioEntryOptions(endTime: 4))
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        let start = Date().addingTimeInterval(-player.progress)
+        player.queue(url: next, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 1, fadeIn: 1)))
+        // rendered ahead (about 2 s in the tests), the blend at 3 s too
+        XCTAssertTrue(waitUntil(4) { player.progress > 2.4 })
+        return (player, recorder, start, next)
+    }
+
+    /// The next entry removed: the entry before fades out alone at its end, its finish comes there
+    func testRemovedAfterTheBlendWasRenderedFadesOutAlone() throws {
+        let (player, recorder, start, next) = try playIntoRenderedBlend()
+        defer { player.stop() }
+        player.removeFromQueue(url: next)
+
+        XCTAssertTrue(waitUntil(6) { player.state == .stopped }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 4, accuracy: 0.4, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started.count, 1, "events \(recorder.events)")
+        // (reported on the main queue, after the stop)
+        XCTAssertTrue(waitUntil(1) { recorder.finished.count == 1 }, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// Another next entry with the same crossfade: the blend comes at its start again, into it
+    func testReplacedAfterTheBlendWasRenderedBlendsIntoTheNewOne() throws {
+        let (player, recorder, start, next) = try playIntoRenderedBlend()
+        defer { player.stop() }
+        let other = try makeToneFile(seconds: 1)
+        player.removeFromQueue(url: next)
+        player.queue(url: other, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 1, fadeIn: 1)))
+
+        XCTAssertTrue(waitUntil(5) { recorder.started.count == 2 }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 3, accuracy: 0.4, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started.last, other.absoluteString)
+        XCTAssertEqual(recorder.finished.count, 1, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(4) { player.state == .stopped }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 4, accuracy: 0.4, "events \(recorder.events)")
+    }
+}
+
+extension PlayerLifecycleSampleBufferTests {
+    /// Another next entry with another blend length: the kept tail fades out alone, the new one follows
+    func testReplacedWithAnotherBlendLengthFadesOutAloneThenFollows() throws {
+        let first = try makeToneFile(seconds: 8)
+        let next = try makeToneFile(seconds: 2)
+        let other = try makeToneFile(seconds: 1)
+        let player = AudioPlayer(configuration: AudioPlayerConfiguration(bufferSizeInSeconds: 10).with(outputMode: outputMode))
+        player.volume = 0
+        let recorder = PlayerEventRecorder()
+        player.delegate = recorder
+        defer { player.stop() }
+        player.play(url: first, headers: [:], options: AudioEntryOptions(endTime: 4))
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        let start = Date().addingTimeInterval(-player.progress)
+        player.queue(url: next, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 1, fadeIn: 1)))
+        XCTAssertTrue(waitUntil(4) { player.progress > 2.4 })
+        player.removeFromQueue(url: next)
+        player.queue(url: other, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 0.5, fadeIn: 0.5)))
+
+        XCTAssertTrue(waitUntil(5) { recorder.started.count == 2 }, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started.last, other.absoluteString)
+        XCTAssertEqual(Date().timeIntervalSince(start), 4, accuracy: 0.4, "events \(recorder.events)")
+        XCTAssertTrue(waitUntil(3) { player.state == .stopped }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 5, accuracy: 0.4, "events \(recorder.events)")
+    }
+}

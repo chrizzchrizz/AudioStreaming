@@ -842,7 +842,8 @@ final class AudioFileStreamProcessor {
     /// Whether decoding has to stop instead of waiting for the renderer: the player is stopping, or
     /// a seek is pending, which is then handed to the source queue.
     private func mustStopDecoding() -> Bool {
-        if playerContext.internalState == .disposed
+        // (the player drops what is read while it sets up rendering a blend again)
+        if playerContext.internalState == .disposed || rendererContext.rerendering.value
             || playerContext.internalState == .pendingNext
             || playerContext.internalState == .stopped
         {

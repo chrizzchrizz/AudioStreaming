@@ -324,4 +324,103 @@ final class BlendRenderTests: XCTestCase {
         from.gain = .nan
         XCTAssertEqual(from.gain, 1)
     }
+
+    // MARK: Rendering a blend again from its tail
+
+    /// The blend keeps the entry before's frames, unmixed, when it starts
+    func testBlendKeepsTheTailOfTheEntryBefore() throws {
+        fill(fromFrames: 2000, toFrames: 1500)
+        // a ramp, to see the order
+        let samples = rendererContext.audioBuffer.mData!.assumingMemoryBound(to: Float.self)
+        for frame in 1000 ..< 2000 {
+            samples[frame * 2] = Float(frame)
+            samples[frame * 2 + 1] = Float(frame)
+        }
+        let blend = PendingBlend(from: from, to: to, frames: 1000, fadeInFrames: 1000, tailChannels: 2)
+        rendererContext.pendingBlends = [blend]
+        _ = render(1500)
+
+        let tail = try XCTUnwrap(blend.tail)
+        XCTAssertTrue(tail.isFilled)
+        XCTAssertEqual(tail.samples[0], 1000)
+        XCTAssertEqual(tail.samples[999 * 2 + 1], 1999)
+    }
+
+    /// Played again: the tail blends into the next entry's frames at the start of the buffer
+    func testReplayedTailBlendsIntoTheNextEntry() {
+        let tail = BlendTail(frames: 1000, channels: 2)
+        tail.samples.update(repeating: 1, count: 2000)
+        tail.isFilled = true
+        let kept = PendingBlend(from: from, to: nil, frames: 1000, fadeInFrames: 1000)
+        // only the next entry's frames are in the buffer; the entry before has its tail left
+        fill(fromFrames: 0, toFrames: 2000)
+        from.framesState.lastFrameQueued = 5000
+        from.framesState.played = 4000
+        rendererContext.pendingBlends = [PendingBlend(replaying: kept, tail: tail, to: to, fadeInFrames: 1000)]
+
+        let output = render(1500)
+        XCTAssertEqual(output.count, 1500)
+        XCTAssertEqual(output[0], expectedBlend(at: 0, frames: 1000, fadeIn: 1000), accuracy: 0.0001)
+        XCTAssertEqual(output[500], expectedBlend(at: 500, frames: 1000, fadeIn: 1000), accuracy: 0.0001)
+        XCTAssertEqual(output[1200], 0.5)
+        XCTAssertEqual(finished.first?.offset, 0)
+        XCTAssertEqual(to.framesState.played, 1500)
+        // the next entry's frames were used once
+        XCTAssertEqual(rendererContext.bufferContext.frameUsedCount, 500)
+    }
+
+    /// Played again without a next entry: the tail fades out alone, then the entry ends
+    func testReplayedTailWithoutANextEntryFadesOutAlone() {
+        let tail = BlendTail(frames: 1000, channels: 2)
+        tail.samples.update(repeating: 1, count: 2000)
+        tail.isFilled = true
+        let kept = PendingBlend(from: from, to: nil, frames: 1000, fadeInFrames: 1000)
+        fill(fromFrames: 0, toFrames: 0)
+        from.framesState.lastFrameQueued = 5000
+        from.framesState.played = 4000
+        rendererContext.pendingBlends = [PendingBlend(replaying: kept, tail: tail, to: nil, fadeInFrames: 1000)]
+
+        let output = render(1000)
+        XCTAssertEqual(output.count, 1000)
+        XCTAssertEqual(output[0], 1)
+        XCTAssertEqual(output[600], AudioPlayerRenderProcessor.blendLevels(at: 600, frames: 1000, fadeInFrames: 1000).fadingOut,
+                       accuracy: 0.0001)
+        XCTAssertEqual(finished.first?.offset, 1000)
+        XCTAssertEqual(from.framesState.played, 5000)
+    }
+
+    /// While the player sets up rendering a blend again, nothing is rendered
+    func testNothingIsRenderedWhileRerendering() {
+        fill(fromFrames: 2000, toFrames: 1000)
+        rendererContext.rerendering.write { $0 = true }
+        XCTAssertTrue(render(512).isEmpty)
+        XCTAssertEqual(processor.renderableAudio().availableFrames, 0)
+        XCTAssertEqual(rendererContext.bufferContext.frameUsedCount, 3000)
+    }
+
+    /// A replay the next entry can't blend into fades out at once, without waiting
+    func testReplayThatWaitsForNoNextEntryFadesOutAtOnce() {
+        processor.canWaitForBlend = { true }
+        let tail = BlendTail(frames: 1000, channels: 2)
+        tail.samples.update(repeating: 1, count: 2000)
+        tail.isFilled = true
+        let kept = PendingBlend(from: from, to: nil, frames: 1000, fadeInFrames: 1000)
+        fill(fromFrames: 0, toFrames: 0)
+        from.framesState.lastFrameQueued = 5000
+        from.framesState.played = 4000
+        rendererContext.pendingBlends = [PendingBlend(replaying: kept, tail: tail, to: nil, fadeInFrames: 1000)]
+        // waits for a next entry
+        XCTAssertTrue(render(512).isEmpty)
+
+        rendererContext.pendingBlends = [PendingBlend(replaying: kept, tail: tail, to: nil, fadeInFrames: 1000, waitsForNext: false)]
+        XCTAssertEqual(render(1000).count, 1000)
+        XCTAssertEqual(from.framesState.played, 5000)
+    }
+
+    /// A reset drops the kept blends: an old tail is not rendered again
+    func testResetDropsTheKeptBlends() {
+        rendererContext.keptBlends = [PendingBlend(from: from, to: to, frames: 100, fadeInFrames: 100, tailChannels: 2)]
+        rendererContext.resetBuffers()
+        XCTAssertTrue(rendererContext.keptBlends.isEmpty)
+    }
 }

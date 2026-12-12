@@ -32,6 +32,12 @@ final class AudioRendererContext {
 
     /// Blends waiting for their start, in the order of their entries (under `lock`)
     var pendingBlends: [PendingBlend] = []
+    /// Renderer output: the blends with a tail, to render one again after a queue change (under
+    /// `lock`). Changed off the render thread only, so a tail is never freed there; cleared when the
+    /// audio is dropped (an old tail no longer belongs to what is rendered).
+    var keptBlends: [PendingBlend] = []
+    /// Renderer output: while the player sets up rendering a blend again, nothing is rendered or decoded
+    let rerendering = Atomic<Bool>(false)
     /// Counts `resetBuffers()`, so the render step drops a blend running when the audio is dropped (under `lock`)
     private(set) var resetCount = 0
 
@@ -73,6 +79,7 @@ final class AudioRendererContext {
         bufferContext.frameUsedCount = 0
         bufferContext.framePendingCount = 0
         pendingBlends.removeAll()
+        keptBlends.removeAll()
         resetCount += 1
     }
 }
@@ -86,12 +93,52 @@ final class PendingBlend {
     let frames: Int
     /// The frames `to` takes to reach its full level, 1…`frames`
     let fadeInFrames: Int
+    /// Renderer output: `from`'s frames of the blend, unmixed and before its gain, kept when the
+    /// blend starts, so it can be rendered again after a queue change
+    let tail: BlendTail?
+    /// `from`'s frames come from `tail`, not from the buffer (rendering the blend again)
+    let replaysTail: Bool
+    /// Replaying without `to`: whether the render may wait for a next entry, or fades out at once
+    let waitsForNext: Bool
 
-    init(from: AudioEntry, to: AudioEntry?, frames: Int, fadeInFrames: Int) {
+    init(from: AudioEntry, to: AudioEntry?, frames: Int, fadeInFrames: Int, tailChannels: Int? = nil) {
         self.from = from
         self.to = to
         self.frames = frames
         self.fadeInFrames = min(max(1, fadeInFrames), frames)
+        tail = tailChannels.map { BlendTail(frames: frames, channels: $0) }
+        replaysTail = false
+        waitsForNext = false
+    }
+
+    /// The blend of `blend.from`'s kept tail into `to` (`nil`: it fades out alone)
+    init(replaying blend: PendingBlend, tail: BlendTail, to: AudioEntry?, fadeInFrames: Int, waitsForNext: Bool = true) {
+        from = blend.from
+        self.to = to
+        frames = blend.frames
+        self.fadeInFrames = min(max(1, fadeInFrames), blend.frames)
+        self.tail = tail
+        replaysTail = true
+        self.waitsForNext = to == nil && waitsForNext
+    }
+}
+
+/// The frames of an entry's end, kept while it blends into the next one
+final class BlendTail {
+    let samples: UnsafeMutablePointer<Float>
+    let frames: Int
+    let channels: Int
+    /// Whether all of `frames` were kept (under the renderer context's `lock`)
+    var isFilled = false
+
+    init(frames: Int, channels: Int) {
+        self.frames = frames
+        self.channels = channels
+        samples = .allocate(capacity: frames * channels)
+    }
+
+    deinit {
+        samples.deallocate()
     }
 }
 
