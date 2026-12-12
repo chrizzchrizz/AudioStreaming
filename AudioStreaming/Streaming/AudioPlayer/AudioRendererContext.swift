@@ -28,6 +28,11 @@ final class AudioRendererContext {
 
     private let configuration: AudioPlayerConfiguration
 
+    /// Blends waiting for their start, in the order of their entries (under `lock`)
+    var pendingBlends: [PendingBlend] = []
+    /// Counts `resetBuffers()`, so the render step drops a blend running when the audio is dropped (under `lock`)
+    private(set) var resetCount = 0
+
     init(configuration: AudioPlayerConfiguration, outputAudioFormat: AVAudioFormat) {
         self.configuration = configuration
 
@@ -65,6 +70,26 @@ final class AudioRendererContext {
         bufferContext.frameStartIndex = 0
         bufferContext.frameUsedCount = 0
         bufferContext.framePendingCount = 0
+        pendingBlends.removeAll()
+        resetCount += 1
+    }
+}
+
+/// A blend of the end of `from` with the start of `to`, which follows it in the buffer (`AudioCrossfade`).
+/// Without `to`, `from` fades out alone over its last frames: it was cut for a crossfade that was taken back.
+final class PendingBlend {
+    let from: AudioEntry
+    let to: AudioEntry?
+    /// The frames the two overlap: `from`'s last ones and `to`'s first ones
+    let frames: Int
+    /// The frames `to` takes to reach its full level, 1…`frames`
+    let fadeInFrames: Int
+
+    init(from: AudioEntry, to: AudioEntry?, frames: Int, fadeInFrames: Int) {
+        self.from = from
+        self.to = to
+        self.frames = frames
+        self.fadeInFrames = min(max(1, fadeInFrames), frames)
     }
 }
 

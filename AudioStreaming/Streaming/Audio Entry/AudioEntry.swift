@@ -35,13 +35,49 @@ class AudioEntry {
         return serial
     }
 
-    /// Where the entry starts and ends; see `AudioEntryOptions`
-    let options: AudioEntryOptions
+    /// Where the entry starts and ends; see `AudioEntryOptions`. Its end time can change until the
+    /// entry is read past it (a crossfade of the entry after it).
+    var options: AudioEntryOptions {
+        lock.withLock { _options }
+    }
+
+    private var _options: AudioEntryOptions
+
+    /// The options the entry was made with, before a crossfade moved its end (a loop's next pass uses them)
+    let queuedOptions: AudioEntryOptions
+
+    /// The entry whose crossfade set the end time (under `lock`)
+    private weak var _endTimeSetBy: AudioEntry?
+
+    var endTimeSetBy: AudioEntry? {
+        lock.withLock { _endTimeSetBy }
+    }
+
+    /// Sets the end time for the crossfade of `entry`
+    func setEndTime(_ endTime: TimeInterval, by entry: AudioEntry? = nil) {
+        lock.withLock {
+            _options.endTime = max(_options.startTime, endTime)
+            _endTimeSetBy = entry
+        }
+    }
+
+    /// Puts back the end time the entry was made with
+    func restoreEndTime() {
+        lock.withLock {
+            _options.endTime = queuedOptions.endTime
+            _endTimeSetBy = nil
+        }
+    }
+
+    /// Whether reading stopped at the end time of `options`, not at the end of the stream. Set and
+    /// read on the player's source queue.
+    var endedAtEndTime = false
 
     /// The gain applied to the entry's samples, read by the render step (under `lock`)
     var gain: Float {
         get { lock.withLock { _gain } }
-        set { lock.withLock { _gain = min(1, max(0, newValue)) } }
+        // (not a number counts as 1, as in `AudioEntryOptions`)
+        set { lock.withLock { _gain = newValue.isNaN ? 1 : min(1, max(0, newValue)) } }
     }
 
     private var _gain: Float
@@ -101,7 +137,8 @@ class AudioEntry {
         self.source = source
         self.outputAudioFormat = outputAudioFormat
         id = entryId
-        self.options = options
+        _options = options
+        queuedOptions = options
         _gain = options.gain
 
         seekTime = options.startTime

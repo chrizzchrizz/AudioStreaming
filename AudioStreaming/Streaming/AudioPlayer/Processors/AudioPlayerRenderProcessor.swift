@@ -30,6 +30,22 @@ final class AudioPlayerRenderProcessor: NSObject {
     private var inputFramesInCurrentRender: Int64 = 0
     /// Where, in the current render, the entry reported by `audioFinishedPlaying` ends
     private(set) var finishedEntryFrameOffset: Int64 = 0
+    /// Whether the render may stop at a blend's start until the next entry has decoded the whole
+    /// blend, instead of the entry before fading out alone. Called where the render runs; `nil`
+    /// never waits (RemoteIO renders what is heard at once).
+    var canWaitForBlend: (() -> Bool)?
+
+    /// The blend the render is in (render thread)
+    private var blendPhase = BlendPhase.none
+
+    private enum BlendPhase {
+        case none
+        /// Mixing `blend.from`'s last frames with `blend.to`'s first; `to` is the playing entry
+        case blending(PendingBlend, done: Int, resetCount: Int)
+        /// `blend.to` was not ready: `from` fades out alone, `to` follows gapless
+        case fadingAlone(PendingBlend, done: Int, resetCount: Int)
+    }
+
     /// The entry and gain applied last, so a gain change of the same entry ramps instead of jumping
     /// (the entry's serial, not a weak reference: no side table is made on the render thread)
     private var gainEntry: UInt64?
@@ -49,6 +65,14 @@ final class AudioPlayerRenderProcessor: NSObject {
     /// - parameter inNumberFrames: An `AVAudioFrameCount` provided by the `AudioEngine` instance
     /// - returns An optional `UnsafePointer` of `AudioBufferList`
     func inRender(inNumberFrames: AVAudioFrameCount) -> UnsafePointer<AudioBufferList>? {
+        if let rendered = renderAroundBlend(inNumberFrames: inNumberFrames) {
+            return rendered
+        }
+        return renderEntries(inNumberFrames: inNumberFrames)
+    }
+
+    /// Renders the entries' frames one after the other (gapless), from the start of the output buffer.
+    private func renderEntries(inNumberFrames: AVAudioFrameCount) -> UnsafePointer<AudioBufferList>? {
         let renderFrameBase = inputFramesInCurrentRender
         defer { inputFramesInCurrentRender += Int64(inNumberFrames) }
         playerContext.entriesLock.lock()
@@ -331,6 +355,256 @@ final class AudioPlayerRenderProcessor: NSObject {
         return UnsafePointer(rendererContext.inOutAudioBufferList)
     }
 
+    // MARK: Blends
+
+    /// The frames of `entry` not rendered yet; `nil` while it is still read.
+    private func framesLeft(of entry: AudioEntry) -> Int? {
+        entry.lock.withLock {
+            let state = entry.framesState
+            return state.lastFrameQueued >= 0 ? state.lastFrameQueued - state.played : nil
+        }
+    }
+
+    /// The blend waiting for the playing entry's end. Drops a phase whose entries no longer play or
+    /// whose audio was reset, and blends that can no longer start.
+    private func currentBlend(playing: AudioEntry?) -> PendingBlend? {
+        let (pending, resetCount) = rendererContext.lock.withLock { (rendererContext.pendingBlends, rendererContext.resetCount) }
+        switch blendPhase {
+        case let .blending(blend, _, reset):
+            if reset != resetCount || playing !== blend.to { blendPhase = .none }
+        case let .fadingAlone(blend, _, reset):
+            if reset != resetCount || playing !== blend.from { blendPhase = .none }
+        case .none:
+            break
+        }
+        guard !pending.isEmpty else { return nil }
+        // a blend whose `to` plays (the change came without it), or whose `from` played to its end
+        func isStale(_ blend: PendingBlend) -> Bool {
+            if let to = blend.to, to === playing { return true }
+            guard blend.from !== playing else { return false }
+            return blend.from.lock.withLock {
+                let state = blend.from.framesState
+                return state.lastFrameQueued >= 0 && state.played >= state.lastFrameQueued
+            }
+        }
+        var current: PendingBlend?
+        var hasStale = false
+        for blend in pending {
+            if isStale(blend) {
+                hasStale = true
+            } else if current == nil, blend.from === playing {
+                current = blend
+            }
+        }
+        if hasStale {
+            // (rare: allocating here is fine)
+            rendererContext.lock.withLock { rendererContext.pendingBlends.removeAll(where: isStale) }
+        }
+        return current
+    }
+
+    private func clearPendingBlend(_ blend: PendingBlend) {
+        rendererContext.lock.withLock {
+            rendererContext.pendingBlends.removeAll { $0 === blend }
+        }
+    }
+
+    /// Renders around a blend: the frames before its start, the mix of both entries, the entry before
+    /// fading out alone, and after it the frames of the entries as usual.
+    ///
+    /// - Returns: `nil` when no blend is near: the entries render as usual.
+    private func renderAroundBlend(inNumberFrames: AVAudioFrameCount) -> UnsafePointer<AudioBufferList>? {
+        // (`.waitingForData` also while the next entry starts reading: the blend goes on then)
+        let state = playerContext.internalState
+        guard state.contains(.running), state != .paused else { return nil }
+        let playing = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
+        let pending = currentBlend(playing: playing)
+        if case .none = blendPhase {
+            guard let pending, let left = framesLeft(of: pending.from), left > 0,
+                  left <= pending.frames + Int(inNumberFrames)
+            else { return nil }
+        }
+
+        let bufferContext = rendererContext.bufferContext
+        let frameSize = Int(bufferContext.sizeInBytes)
+        let channels = Int(outputAudioFormat.mChannelsPerFrame)
+        let total = Int(bufferContext.totalFrameCount)
+        guard let outRaw = rendererContext.inOutAudioBufferList[0].mBuffers.mData,
+              let ring = rendererContext.audioBuffer.mData?.assumingMemoryBound(to: Float.self)
+        else { return nil }
+        let out = outRaw.assumingMemoryBound(to: Float.self)
+        let isMuted = playerContext.muted.value
+        let frameCount = Int(inNumberFrames)
+        let renderFrameBase = inputFramesInCurrentRender
+        var written = 0
+        /// Whether the rest is rendered as usual (no blend left), not left silent (waiting)
+        var continuesAsUsual = true
+
+        // the frames at the start of the buffer, and how many there are
+        func ringState() -> (start: Int, used: Int) {
+            rendererContext.lock.withLock { (Int(bufferContext.frameStartIndex), Int(bufferContext.frameUsedCount)) }
+        }
+        func consume(_ frames: Int) {
+            rendererContext.lock.withLock {
+                bufferContext.frameStartIndex = UInt32((Int(bufferContext.frameStartIndex) + frames) % total)
+                bufferContext.frameUsedCount -= UInt32(min(frames, Int(bufferContext.frameUsedCount)))
+            }
+        }
+        func play(_ frames: Int, of entry: AudioEntry) {
+            entry.lock.withLock { entry.framesState.played += frames }
+        }
+        /// Copies `frames` from the start of the buffer to the output at `offset`, times `level(frame)` and the gain
+        func copy(_ frames: Int, to offset: Int, gain: Float, level: (Int) -> Float) {
+            let start = ringState().start
+            for frame in 0 ..< frames {
+                let source = ((start + frame) % total) * channels
+                let target = (offset + frame) * channels
+                let factor = gain * level(frame)
+                for channel in 0 ..< channels {
+                    out[target + channel] = ring[source + channel] * factor
+                }
+            }
+        }
+
+        renderLoop: while written < frameCount {
+            switch blendPhase {
+            case .none:
+                guard let blend = pending, playing === blend.from, let left = framesLeft(of: blend.from) else {
+                    break renderLoop
+                }
+                if left > blend.frames {
+                    // before the blend's start
+                    let frames = min(frameCount - written, left - blend.frames)
+                    copy(frames, to: written, gain: 1) { _ in 1 }
+                    applyGain(blend.from.gain, of: blend.from, to: isMuted ? nil : out, at: written, frames: frames)
+                    consume(frames)
+                    play(frames, of: blend.from)
+                    written += frames
+                    continue renderLoop
+                }
+                let reset = rendererContext.lock.withLock { rendererContext.resetCount }
+                guard left == blend.frames, let to = blend.to else {
+                    // no entry to blend into, or rendered past the blend's start (it was planned late):
+                    // the rest fades out alone
+                    clearPendingBlend(blend)
+                    blendPhase = .fadingAlone(blend, done: blend.frames - min(left, blend.frames), resetCount: reset)
+                    continue renderLoop
+                }
+                let (_, used) = ringState()
+                // the next entry's own frames, not those of one after it
+                let toIsReady = used - left >= blend.frames && to.lock.withLock { to.framesState.queued >= blend.frames }
+                if toIsReady {
+                    clearPendingBlend(blend)
+                    blendPhase = .blending(blend, done: 0, resetCount: reset)
+                    // the change is heard at the blend's start
+                    finishedEntryFrameOffset = renderFrameBase + Int64(written)
+                    audioFinishedPlaying?(blend.from)
+                } else if canWaitForBlend?() == true {
+                    // the renderer output waits for the next entry; nothing is rendered past here
+                    continuesAsUsual = false
+                    break renderLoop
+                } else {
+                    Logger.debug("the next entry is not ready for the blend: fading out alone", category: .audioRendering)
+                    clearPendingBlend(blend)
+                    blendPhase = .fadingAlone(blend, done: 0, resetCount: reset)
+                }
+
+            case let .blending(blend, done, reset):
+                guard let to = blend.to else {
+                    blendPhase = .none
+                    break renderLoop
+                }
+                let frames = min(frameCount - written, blend.frames - done)
+                let (start, _) = ringState()
+                let fromGain = blend.from.gain
+                let toGain = to.gain
+                for frame in 0 ..< frames {
+                    let levels = Self.blendLevels(at: done + frame, frames: blend.frames, fadeInFrames: blend.fadeInFrames)
+                    let fading = ((start + frame) % total) * channels
+                    let coming = ((start + blend.frames + frame) % total) * channels
+                    let target = (written + frame) * channels
+                    for channel in 0 ..< channels {
+                        out[target + channel] = ring[fading + channel] * fromGain * levels.fadingOut
+                            + ring[coming + channel] * toGain * levels.fadingIn
+                    }
+                }
+                // the frames of the entry before are used; `to`'s are used too and skipped at the end
+                consume(frames)
+                play(frames, of: to)
+                written += frames
+                if done + frames == blend.frames {
+                    consume(blend.frames)
+                    blendPhase = .none
+                    // `to` goes on at its gain
+                    applyGain(toGain, of: to, to: nil, at: 0, frames: 1)
+                    break renderLoop
+                } else {
+                    blendPhase = .blending(blend, done: done + frames, resetCount: reset)
+                }
+
+            case let .fadingAlone(blend, done, reset):
+                let frames = min(frameCount - written, blend.frames - done)
+                copy(frames, to: written, gain: blend.from.gain) { frame in
+                    Self.blendLevels(at: done + frame, frames: blend.frames, fadeInFrames: blend.fadeInFrames).fadingOut
+                }
+                consume(frames)
+                play(frames, of: blend.from)
+                written += frames
+                if done + frames == blend.frames {
+                    blendPhase = .none
+                    finishedEntryFrameOffset = renderFrameBase + Int64(written)
+                    audioFinishedPlaying?(blend.from)
+                    break renderLoop
+                } else {
+                    blendPhase = .fadingAlone(blend, done: done + frames, resetCount: reset)
+                }
+            }
+        }
+
+        if isMuted, written > 0 {
+            memset(outRaw, 0, written * frameSize)
+        }
+        if written > 0 {
+            copiedFramesCount += Int64(written)
+            if playerContext.internalState != .playing {
+                playerContext.setInternalState(to: .playing) { state in
+                    state.contains(.running) && state != .paused
+                }
+            }
+            if rendererContext.waiting.value {
+                rendererContext.packetsSemaphore.signal()
+            }
+        }
+
+        if written < frameCount, continuesAsUsual {
+            // the rest as usual, after what was written
+            inputFramesInCurrentRender = renderFrameBase + Int64(written)
+            rendererContext.inOutAudioBufferList[0].mBuffers.mData = outRaw + written * frameSize
+            let copiedBefore = copiedFramesCount
+            _ = renderEntries(inNumberFrames: AVAudioFrameCount(frameCount - written))
+            // (the frames it copied: its byte size stays as it was when it copies none)
+            let rest = Int(min(Int64(frameCount - written), copiedFramesCount - copiedBefore))
+            rendererContext.inOutAudioBufferList[0].mBuffers.mData = outRaw
+            rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize = UInt32((written + rest) * frameSize)
+        } else {
+            if written < frameCount {
+                memset(outRaw + written * frameSize, 0, (frameCount - written) * frameSize)
+            }
+            rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize = UInt32(written * frameSize)
+        }
+        rendererContext.inOutAudioBufferList[0].mBuffers.mNumberChannels = outputAudioFormat.mChannelsPerFrame
+        inputFramesInCurrentRender = renderFrameBase + Int64(frameCount)
+        return UnsafePointer(rendererContext.inOutAudioBufferList)
+    }
+
+    /// The levels at `frame` of a blend: the entry before goes out on a cosine over the whole blend,
+    /// the next one comes in on a sine over its fade-in (equal power when both are as long).
+    static func blendLevels(at frame: Int, frames: Int, fadeInFrames: Int) -> (fadingIn: Float, fadingOut: Float) {
+        let fraction = min(max(Double(frame) / Double(max(frames, 1)), 0), 1)
+        let fadeIn = min(Double(frame) / Double(max(fadeInFrames, 1)), 1)
+        return (Float(sin(fadeIn * .pi / 2)), Float(cos(fraction * .pi / 2)))
+    }
+
     /// Multiplies the copied frames of `entry` with its gain. A gain change of the entry it applied to
     /// last ramps over these frames, so it doesn't click; a new entry starts at its gain.
     private func applyGain(_ gain: Float, of entry: AudioEntry, to samples: UnsafeMutablePointer<Float>?,
@@ -415,14 +689,33 @@ final class AudioPlayerRenderProcessor: NSObject {
 
     /// The decoded audio ready to render, so the renderer output renders only full buffers.
     /// `playingEntryFramesLeft` is `nil` until the playing entry is fully decoded.
+    ///
+    /// Around a blend: the frames of the next entry mixed into the end of the one before are not
+    /// counted twice, the entry before ends at the blend's start, and while the next entry is not
+    /// ready and the render may wait, nothing past the blend's start is renderable.
     func renderableAudio() -> (availableFrames: UInt32, hasPlayingEntry: Bool, playingEntryFramesLeft: Int?) {
         let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
-        let available = rendererContext.lock.withLock { rendererContext.bufferContext.frameUsedCount }
-        guard let playingEntry else { return (available, false, nil) }
-        let framesLeft: Int? = playingEntry.lock.withLock {
-            let state = playingEntry.framesState
-            return state.lastFrameQueued >= 0 ? state.lastFrameQueued - state.played : nil
+        let available = Int(rendererContext.lock.withLock { rendererContext.bufferContext.frameUsedCount })
+        guard let playingEntry else { return (UInt32(available), false, nil) }
+        let framesLeft = framesLeft(of: playingEntry)
+        let blend = currentBlend(playing: playingEntry)
+        switch blendPhase {
+        case let .blending(running, _, _):
+            return (UInt32(max(0, available - running.frames)), true, framesLeft)
+        case .fadingAlone:
+            return (UInt32(available), true, framesLeft)
+        case .none:
+            guard let blend, let to = blend.to, let left = framesLeft, left >= blend.frames else {
+                return (UInt32(available), true, framesLeft)
+            }
+            let beforeStart = left - blend.frames
+            if available - left >= blend.frames, to.lock.withLock(body: { to.framesState.queued >= blend.frames }) {
+                return (UInt32(max(0, available - blend.frames)), true, beforeStart)
+            }
+            if canWaitForBlend?() == true {
+                return (UInt32(min(available, beforeStart)), true, beforeStart)
+            }
+            return (UInt32(available), true, framesLeft)
         }
-        return (available, true, framesLeft)
     }
 }

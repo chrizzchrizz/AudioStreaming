@@ -154,3 +154,97 @@ extension PlayerLifecycleTests {
         XCTAssertLessThan(Date().timeIntervalSince(start), 1.8, "events \(recorder.events)")
     }
 }
+
+/// Blends inside the player (`AudioCrossfade`), on both outputs.
+extension PlayerLifecycleTests {
+    /// The next entry comes in at the blend's start: one second before the end of the one before
+    func testCrossfadeChangesEntryAtTheBlendStart() throws {
+        let first = try makeToneFile(seconds: 5)
+        let second = try makeToneFile(seconds: 2)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: first, headers: [:], options: AudioEntryOptions(endTime: 3))
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        let start = Date().addingTimeInterval(-player.progress)
+        player.queue(url: second, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 3, duration: 1, fadeIn: 1)))
+
+        XCTAssertTrue(waitUntil(4) { recorder.started.count == 2 }, "events \(recorder.events)")
+        // at 2 s, not at 3 s
+        XCTAssertEqual(Date().timeIntervalSince(start), 2, accuracy: 0.35, "events \(recorder.events)")
+        XCTAssertEqual(recorder.finished.first?.id, first.absoluteString)
+        XCTAssertLessThan(player.progress, 0.4)
+        // the second plays all of its 2 s from there
+        XCTAssertTrue(waitUntil(4) { player.state == .stopped }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 4, accuracy: 0.4, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// The entry before, still being read, gets the end the crossfade asks for
+    func testCrossfadeCutsTheEntryBeforeWhileItIsRead() throws {
+        // the renderer output reads ahead without a limit: the entry is read before the queue call
+        try XCTSkipIf(outputMode == .renderer)
+        let first = try makeToneFile(seconds: 12)
+        let second = try makeToneFile(seconds: 1)
+        // decoded about 2 s ahead of what is heard: the end at 4 s is not read yet
+        let player = AudioPlayer(configuration: AudioPlayerConfiguration(bufferSizeInSeconds: 2).with(outputMode: outputMode))
+        player.volume = 0
+        let recorder = PlayerEventRecorder()
+        player.delegate = recorder
+        defer { player.stop() }
+
+        player.play(url: first)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        let start = Date().addingTimeInterval(-player.progress)
+        player.queue(url: second, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 0.5, fadeIn: 0.5)))
+
+        XCTAssertTrue(waitUntil(6) { recorder.started.count == 2 }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 3.5, accuracy: 0.35, "events \(recorder.events)")
+    }
+
+    /// Queued too late (the entry before was read past the end): gapless at its end
+    func testCrossfadeQueuedTooLateIsGapless() throws {
+        let first = try makeToneFile(seconds: 2)
+        let second = try makeToneFile(seconds: 1)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: first)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        let start = Date().addingTimeInterval(-player.progress)
+        // the whole file fits the buffer: read to its end already
+        waitUntil(0.3) { false }
+        player.queue(url: second, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 1.5, duration: 0.5, fadeIn: 0.5)))
+
+        XCTAssertTrue(waitUntil(4) { recorder.started.count == 2 }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 2, accuracy: 0.35, "events \(recorder.events)")
+    }
+}
+
+extension PlayerLifecycleTests {
+    /// Removing the entry of a crossfade gives the entry before its end back
+    func testRemovingACrossfadeEntryGivesTheEndBack() throws {
+        try XCTSkipIf(outputMode == .renderer)
+        let first = try makeToneFile(seconds: 8)
+        let second = try makeToneFile(seconds: 1)
+        let player = AudioPlayer(configuration: AudioPlayerConfiguration(bufferSizeInSeconds: 2).with(outputMode: outputMode))
+        player.volume = 0
+        let recorder = PlayerEventRecorder()
+        player.delegate = recorder
+        defer { player.stop() }
+
+        player.play(url: first)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        player.queue(url: second, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 0.5, fadeIn: 0.5)))
+        waitUntil(0.3) { false }
+        player.removeFromQueue(url: second)
+
+        // plays on past 4 s
+        XCTAssertTrue(waitUntil(6) { player.progress > 4.6 }, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started.count, 1, "events \(recorder.events)")
+    }
+}

@@ -81,6 +81,33 @@ final class EntryWindowTests: XCTestCase {
         XCTAssertNotEqual(first.serial, second.serial)
     }
 
+    func testCrossfadeEndCanBeTakenBack() {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+        let entry = AudioEntry(source: StubAudioSource(length: 0, audioFileHint: 0), entryId: AudioEntryId(id: "a"),
+                               outputAudioFormat: format, options: AudioEntryOptions(endTime: 100))
+        let next = AudioEntry(source: StubAudioSource(length: 0, audioFileHint: 0), entryId: AudioEntryId(id: "b"),
+                              outputAudioFormat: format)
+        entry.setEndTime(90, by: next)
+        XCTAssertEqual(entry.options.endTime, 90)
+        XCTAssertTrue(entry.endTimeSetBy === next)
+        // a loop's next pass uses the options it was made with
+        XCTAssertEqual(entry.queuedOptions.endTime, 100)
+        entry.restoreEndTime()
+        XCTAssertEqual(entry.options.endTime, 100)
+        XCTAssertNil(entry.endTimeSetBy)
+    }
+
+    func testEndCanMoveUntilItIsReached() {
+        var window = EntryWindow(start: 0, end: 100)
+        _ = window.admit(50)
+        XCTAssertTrue(window.setEnd(nil))
+        XCTAssertTrue(window.setEnd(60))
+        XCTAssertFalse(window.setEnd(40))
+        _ = window.admit(20)
+        XCTAssertTrue(window.reachedEnd)
+        XCTAssertFalse(window.setEnd(nil))
+    }
+
     func testOptionsAreClamped() {
         let options = AudioEntryOptions(startTime: -1, endTime: -2, gain: 2)
         XCTAssertEqual(options.startTime, 0)
@@ -126,7 +153,10 @@ final class EntryWindowTests: XCTestCase {
     func testReadingStopsAtTheEnd() throws {
         let harness = DecodeHarness(bufferSeconds: 10)
         _ = try harness.decode(["aac.m4a"], chunkSize: 1024, options: [AudioEntryOptions(endTime: 0.3)])
-        XCTAssertTrue(harness.processor.reachedEntryEnd)
+        XCTAssertTrue(harness.lastEndedAtEndTime)
+        let size = try GaplessFixture.data("aac.m4a").count
+        // (the header and the packets read ahead come first: only stopping before the end is certain)
+        XCTAssertLessThan(harness.lastParsedBytes, size - 2048)
     }
 
     /// The next entry follows at once, without a gap, after the end of the first

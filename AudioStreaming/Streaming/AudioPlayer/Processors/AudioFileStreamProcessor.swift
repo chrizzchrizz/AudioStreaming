@@ -156,6 +156,7 @@ final class AudioFileStreamProcessor {
 
     /// Closes the currently open `AudioFileStream` instance, if opened.
     func closeFileStreamIfNeeded() {
+        window = nil
         if isProcessingOggVorbis {
             isProcessingOggVorbis = false
             oggVorbisProcessor.cleanup()
@@ -285,6 +286,19 @@ final class AudioFileStreamProcessor {
             return oggVorbisProcessor.window?.reachedEnd ?? false
         }
         return window?.reachedEnd ?? false
+    }
+
+    /// Moves the end of the reading entry to `endTime`, unless it was decoded past it already.
+    /// Call it on the source queue, where it is decoded.
+    ///
+    /// - Returns: Whether the entry ends there now.
+    func setReadingEntryEnd(_ endTime: TimeInterval?) -> Bool {
+        let frame = endTime.map { EntryWindow.frames($0, outputAudioFormat.mSampleRate) }
+        // (no window yet: its stream is not open, and the window is made from the entry's options)
+        if isProcessingOggVorbis {
+            return oggVorbisProcessor.window?.setEnd(frame) ?? true
+        }
+        return window?.setEnd(frame) ?? true
     }
 
     /// Ends the reading entry at the end its options ask for: the frames held back are all before

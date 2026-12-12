@@ -14,7 +14,7 @@ struct EntryWindow {
     private(set) var isUntouched = true
 
     private let keepFrom: Int
-    private let end: Int?
+    private var end: Int?
 
     /// - parameter start: The first frame to keep; frames before it are dropped.
     /// - parameter end: The frame the entry ends at; `nil` plays it to the end of its stream.
@@ -61,6 +61,16 @@ struct EntryWindow {
         let keepStart = min(max(start, keepFrom), finish)
         let keepEnd = end.map { max(keepStart, min(finish, $0)) } ?? finish
         return (keepStart - start, keepEnd - keepStart)
+    }
+
+    /// Moves the end to `frame` (`nil`: the end of the stream), while no frame past it was decoded
+    /// and the old end was not reached.
+    ///
+    /// - Returns: Whether the end moved.
+    mutating func setEnd(_ frame: Int?) -> Bool {
+        guard !reachedEnd, frame.map({ position <= $0 }) ?? true else { return false }
+        end = frame
+        return true
     }
 
     /// The position of the first decoded frame turned out different (a FLAC seek): moves it while

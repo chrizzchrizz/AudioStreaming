@@ -108,6 +108,9 @@ final class DecodeHarness {
     private var errors: [AudioPlayerError] = []
     /// The entry of the last fixture decoded
     private(set) var lastEntry: AudioEntry?
+    /// The bytes parsed of the last fixture, and whether it ended at its end time
+    private(set) var lastParsedBytes = 0
+    private(set) var lastEndedAtEndTime = false
 
     /// - parameter bufferSeconds: Size of the ring buffer; a small one makes the decoder wait for space often.
     /// - parameter consumeFramesPerPass: Frames the consumer takes per pass, like one render slice.
@@ -181,6 +184,8 @@ final class DecodeHarness {
                 }
                 reachedEnd = processor.reachedEntryEnd
             }
+            lastParsedBytes = min(offset, fixture.data.count)
+            lastEndedAtEndTime = reachedEnd
             if reachedEnd {
                 processor.finishStreamAtEntryEnd()
             } else {
