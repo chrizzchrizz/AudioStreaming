@@ -19,17 +19,24 @@ public struct AudioEntryOptions: Equatable, Sendable {
     public var gain: Float
     /// How the entry blends in from the one before it; `nil` follows it gapless.
     public var crossfade: AudioCrossfade?
+    /// Seconds into the audio where reading waits until the entry's end is decided: until the next
+    /// entry is queued (with or without a crossfade), or until the player runs short of audio. A
+    /// crossfade queued later can then still cut the entry, which the renderer output, rendering far
+    /// ahead of what is heard, would otherwise have read to its end long before, as would a large
+    /// buffer. Reading waits only while more is decoded ahead than the player's `holdMinimumLead`.
+    public var holdTime: TimeInterval?
 
     /// Times that are not finite or beyond `longestTime` count as none: a start of 0, no end.
     /// A gain that is not a number counts as 1.
     public init(startTime: TimeInterval = 0, endTime: TimeInterval? = nil, gain: Float = 1,
-                crossfade: AudioCrossfade? = nil)
+                crossfade: AudioCrossfade? = nil, holdTime: TimeInterval? = nil)
     {
         let start = Self.isUsable(startTime) ? max(0, startTime) : 0
         self.startTime = start
         self.endTime = endTime.flatMap { Self.isUsable($0) ? max(start, $0) : nil }
         self.gain = gain.isNaN ? 1 : min(1, max(0, gain))
         self.crossfade = crossfade
+        self.holdTime = holdTime.flatMap { Self.isUsable($0) ? max(start, $0) : nil }
     }
 
     /// The longest time accepted, about 11.6 days: frames at any sample rate fit in `Int` with room

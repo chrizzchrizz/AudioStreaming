@@ -694,6 +694,12 @@ final class AudioPlayerRenderProcessor: NSObject {
     /// counted twice, the entry before ends at the blend's start, and while the next entry is not
     /// ready and the render may wait, nothing past the blend's start is renderable.
     func renderableAudio() -> (availableFrames: UInt32, hasPlayingEntry: Bool, playingEntryFramesLeft: Int?) {
+        // a decoder waiting at a hold checks again whether it may still wait (the output asks here
+        // also while it renders nothing)
+        if rendererContext.decoderHolds.value, rendererContext.waiting.value {
+            rendererContext.decoderHolds.write { $0 = false }
+            rendererContext.packetsSemaphore.signal()
+        }
         let playingEntry = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
         let available = Int(rendererContext.lock.withLock { rendererContext.bufferContext.frameUsedCount })
         guard let playingEntry else { return (UInt32(available), false, nil) }

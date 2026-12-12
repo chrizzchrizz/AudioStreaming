@@ -10,6 +10,8 @@ var maxFramesPerSlice: AVAudioFrameCount = 8192
 
 final class AudioRendererContext {
     let waiting = Atomic<Bool>(false)
+    /// Whether the decoder waits at a hold (`AudioEntryOptions.holdTime`), not for room
+    let decoderHolds = Atomic<Bool>(false)
 
     let lock = UnfairLock()
 

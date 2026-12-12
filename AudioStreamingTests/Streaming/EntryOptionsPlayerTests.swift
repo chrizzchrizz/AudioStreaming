@@ -227,16 +227,19 @@ extension PlayerLifecycleTests {
 extension PlayerLifecycleTests {
     /// Removing the entry of a crossfade gives the entry before its end back
     func testRemovingACrossfadeEntryGivesTheEndBack() throws {
+        // the renderer output reads on to the end once it is decided: see the test after this one
         try XCTSkipIf(outputMode == .renderer)
         let first = try makeToneFile(seconds: 8)
         let second = try makeToneFile(seconds: 1)
         let player = AudioPlayer(configuration: AudioPlayerConfiguration(bufferSizeInSeconds: 2).with(outputMode: outputMode))
         player.volume = 0
+        player.holdMinimumLead.write { $0 = 1 }
         let recorder = PlayerEventRecorder()
         player.delegate = recorder
         defer { player.stop() }
 
-        player.play(url: first)
+        // (the renderer output would read it to its end before the queue call without the hold)
+        player.play(url: first, headers: [:], options: AudioEntryOptions(holdTime: 3))
         XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
         player.queue(url: second, headers: [:],
                      options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 0.5, fadeIn: 0.5)))
@@ -246,5 +249,118 @@ extension PlayerLifecycleTests {
         // plays on past 4 s
         XCTAssertTrue(waitUntil(6) { player.progress > 4.6 }, "events \(recorder.events)")
         XCTAssertEqual(recorder.started.count, 1, "events \(recorder.events)")
+    }
+}
+
+/// The hold (`AudioEntryOptions.holdTime`): reading waits before the end until the next entry is queued.
+extension PlayerLifecycleTests {
+    private func makeHoldingPlayer() -> (AudioPlayer, PlayerEventRecorder) {
+        let player = AudioPlayer(configuration: AudioPlayerConfiguration(bufferSizeInSeconds: 30).with(outputMode: outputMode))
+        player.volume = 0
+        // (waits while more than 1 s is rendered ahead)
+        player.holdMinimumLead.write { $0 = 1 }
+        let recorder = PlayerEventRecorder()
+        player.delegate = recorder
+        return (player, recorder)
+    }
+
+    /// The entry before waits at its hold: a crossfade queued later still cuts it, on both outputs
+    func testHoldLetsACrossfadeQueuedLaterCutTheEntry() throws {
+        let first = try makeToneFile(seconds: 12)
+        let second = try makeToneFile(seconds: 1)
+        let (player, recorder) = makeHoldingPlayer()
+        defer { player.stop() }
+
+        player.play(url: first, headers: [:], options: AudioEntryOptions(holdTime: 3))
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        let start = Date().addingTimeInterval(-player.progress)
+        waitUntil(0.5) { false }
+        player.queue(url: second, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 0.5, fadeIn: 0.5)))
+
+        XCTAssertTrue(waitUntil(6) { recorder.started.count == 2 }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 3.5, accuracy: 0.4, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// Nothing queued: the hold gives way when the player runs short of audio, and the entry plays to its end
+    func testHoldGivesWayWhenShortOfAudio() throws {
+        let first = try makeToneFile(seconds: 3)
+        let (player, recorder) = makeHoldingPlayer()
+        defer { player.stop() }
+
+        player.play(url: first, headers: [:], options: AudioEntryOptions(holdTime: 1))
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        let start = Date().addingTimeInterval(-player.progress)
+
+        XCTAssertTrue(waitUntil(6) { player.state == .stopped }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 3, accuracy: 0.4, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// A gapless next entry also ends the hold: no wait at the end
+    func testHoldEndsWhenTheNextEntryIsQueued() throws {
+        let first = try makeToneFile(seconds: 3)
+        let second = try makeToneFile(seconds: 1)
+        let (player, recorder) = makeHoldingPlayer()
+        player.holdMinimumLead.write { $0 = 0.5 }
+        defer { player.stop() }
+
+        player.play(url: first, headers: [:], options: AudioEntryOptions(holdTime: 1))
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        let start = Date().addingTimeInterval(-player.progress)
+        player.queue(url: second)
+
+        XCTAssertTrue(waitUntil(5) { recorder.started.count == 2 }, "events \(recorder.events)")
+        XCTAssertEqual(Date().timeIntervalSince(start), 3, accuracy: 0.35, "events \(recorder.events)")
+    }
+}
+
+/// Seek and pause around a blend, on both outputs.
+extension PlayerLifecycleTests {
+    /// A seek back before the blend: the blend comes again at its time
+    func testSeekBeforeTheBlendBlendsAgain() throws {
+        let first = try makeToneFile(seconds: 8)
+        let second = try makeToneFile(seconds: 2)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: first, headers: [:], options: AudioEntryOptions(endTime: 4))
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        player.queue(url: second, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 4, duration: 1, fadeIn: 1)))
+        XCTAssertTrue(waitUntil(4) { player.progress > 1.5 })
+        player.seek(to: 1)
+        let seeked = Date()
+
+        XCTAssertTrue(waitUntil(5) { recorder.started.count == 2 }, "events \(recorder.events)")
+        // from 1 s to the blend's start at 3 s
+        XCTAssertEqual(Date().timeIntervalSince(seeked), 2, accuracy: 0.45, "events \(recorder.events)")
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// Paused in the middle of a blend: the change and the rest come after the pause
+    func testPauseDuringTheBlend() throws {
+        let first = try makeToneFile(seconds: 5)
+        let second = try makeToneFile(seconds: 2)
+        let (player, recorder) = makePlayer()
+        defer { player.stop() }
+
+        player.play(url: first, headers: [:], options: AudioEntryOptions(endTime: 3))
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.1 })
+        player.queue(url: second, headers: [:],
+                     options: AudioEntryOptions(crossfade: AudioCrossfade(previousEnd: 3, duration: 2, fadeIn: 2)))
+        XCTAssertTrue(waitUntil(4) { recorder.started.count == 2 }, "events \(recorder.events)")
+        waitUntil(0.5) { false }
+        player.pause()
+        waitUntil(1) { false }
+        let paused = player.progress
+        XCTAssertEqual(player.state, .paused)
+        player.resume()
+
+        XCTAssertTrue(waitUntil(5) { player.state == .stopped }, "events \(recorder.events)")
+        XCTAssertGreaterThan(paused, 0.3)
+        XCTAssertLessThan(paused, 1)
+        XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
     }
 }

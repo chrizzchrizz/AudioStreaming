@@ -73,6 +73,14 @@ class AudioEntry {
     /// read on the player's source queue.
     var endedAtEndTime = false
 
+    /// Whether the end was decided: reading no longer waits at `options.holdTime` (also when read again)
+    var isHoldReleased: Bool {
+        get { lock.withLock { _isHoldReleased } }
+        set { lock.withLock { _isHoldReleased = newValue } }
+    }
+
+    private var _isHoldReleased = false
+
     /// The gain applied to the entry's samples, read by the render step (under `lock`)
     var gain: Float {
         get { lock.withLock { _gain } }

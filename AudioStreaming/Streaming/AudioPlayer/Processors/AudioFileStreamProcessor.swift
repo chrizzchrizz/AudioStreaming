@@ -42,7 +42,9 @@ final class AudioFileStreamProcessor {
     private lazy var oggVorbisProcessor = OggVorbisStreamProcessor(
         playerContext: playerContext,
         rendererContext: rendererContext,
-        outputAudioFormat: outputAudioFormat
+        outputAudioFormat: outputAudioFormat,
+        window: window,
+        waitsAtHold: { [unowned self] in self.waitsAtHold() }
     )
 
     var audioFileStream: AudioFileStreamID?
@@ -64,8 +66,13 @@ final class AudioFileStreamProcessor {
     private var packetTable: AudioFilePacketTableInfo?
     /// Drops the priming and remainder frames of the reading entry's stream, and the frames before a seek's target
     private var trimmer: GaplessTrimmer?
-    /// Keeps the reading entry's frames between the start and end its options ask for
-    private var window: EntryWindow?
+    /// Keeps the reading entry's frames between the start and end its options ask for, shared with
+    /// the Ogg Vorbis processor and the player
+    let window = SharedEntryWindow()
+
+    /// Whether decoding may wait at a hold now (`AudioEntryOptions.holdTime`); `nil` never waits.
+    /// When it returns false while holding, the hold is released.
+    var mayHold: (() -> Bool)?
     /// Assume the usual encoder delay for streams that carry no gapless info
     private let assumeEncoderDelay: Bool
     /// The type of the reading entry's file, `kAudioFileStreamProperty_FileFormat`
@@ -132,13 +139,10 @@ final class AudioFileStreamProcessor {
     /// - Returns: An `OSStatus` value indicating if an error occurred or not.
 
     func openFileStream(with fileHint: AudioFileTypeID) -> OSStatus {
-        window = playerContext.audioReadingEntry.map {
-            EntryWindow(options: $0.options, sampleRate: outputAudioFormat.mSampleRate)
-        }
+        window.start(for: playerContext.audioReadingEntry, sampleRate: outputAudioFormat.mSampleRate)
         // Check if this is an Ogg Vorbis file
         if fileHint == kAudioFileOggType {
             isProcessingOggVorbis = true
-            oggVorbisProcessor.window = window
             return noErr
         } else {
             isProcessingOggVorbis = false
@@ -156,7 +160,7 @@ final class AudioFileStreamProcessor {
 
     /// Closes the currently open `AudioFileStream` instance, if opened.
     func closeFileStreamIfNeeded() {
-        window = nil
+        window.clear()
         if isProcessingOggVorbis {
             isProcessingOggVorbis = false
             oggVorbisProcessor.cleanup()
@@ -282,23 +286,37 @@ final class AudioFileStreamProcessor {
     /// Whether the reading entry reached the end its options ask for: the player then ends it as if
     /// its stream ended (`finishStreamAtEntryEnd()`), without reading the rest.
     var reachedEntryEnd: Bool {
-        if isProcessingOggVorbis {
-            return oggVorbisProcessor.window?.reachedEnd ?? false
-        }
-        return window?.reachedEnd ?? false
+        window.reachedEnd
     }
 
-    /// Moves the end of the reading entry to `endTime`, unless it was decoded past it already.
-    /// Call it on the source queue, where it is decoded.
+    /// Moves the end of `entry`, being read or not read yet, to `endTime`, unless it was decoded
+    /// past it already. Any thread: the decoder may be waiting at a hold on the source queue.
     ///
     /// - Returns: Whether the entry ends there now.
-    func setReadingEntryEnd(_ endTime: TimeInterval?) -> Bool {
-        let frame = endTime.map { EntryWindow.frames($0, outputAudioFormat.mSampleRate) }
-        // (no window yet: its stream is not open, and the window is made from the entry's options)
-        if isProcessingOggVorbis {
-            return oggVorbisProcessor.window?.setEnd(frame) ?? true
+    @discardableResult
+    func setEntryEnd(_ endTime: TimeInterval?, for entry: AudioEntry, apply: () -> Void = {}) -> Bool {
+        window.setEnd(endTime.map { EntryWindow.frames($0, outputAudioFormat.mSampleRate) }, for: entry, apply: apply)
+    }
+
+    /// Whether decoding waits at the hold now; releases it when it may not wait
+    func waitsAtHold() -> Bool {
+        var holds = false
+        if window.isHolding {
+            if mayHold?() == true {
+                holds = true
+            } else {
+                window.releaseHold()
+            }
         }
-        return window?.setEnd(frame) ?? true
+        // (the output then wakes the decoder to check again)
+        rendererContext.decoderHolds.write { $0 = holds }
+        return holds
+    }
+
+    /// `space`, at most up to the hold (and a little past, so it never comes to nothing)
+    private func cappedForHold(_ space: FreeSpace) -> FreeSpace {
+        guard let before = window.framesBeforeHold else { return space }
+        return FreeSpace(start: space.start, count: UInt32(min(Int(space.count), max(before, 1024))))
     }
 
     /// Ends the reading entry at the end its options ask for: the frames held back are all before
@@ -391,8 +409,8 @@ final class AudioFileStreamProcessor {
             AudioConverterReset(converted)
         }
 
-        window = EntryWindow(options: readingEntry.options, sampleRate: outputAudioFormat.mSampleRate,
-                             seekTime: readingEntry.lock.withLock { readingEntry.seekTime })
+        window.start(for: readingEntry, sampleRate: outputAudioFormat.mSampleRate,
+                     seekTime: readingEntry.lock.withLock { readingEntry.seekTime })
         readingEntry.reset()
         readingEntry.seek(at: Int(seekByteOffset))
         parserByteOffset = seekByteOffset
@@ -795,14 +813,15 @@ final class AudioFileStreamProcessor {
     ///
     /// - Returns: `nil` when decoding has to stop: the player is stopping or a seek is pending.
     private func waitForFreeSpace() -> FreeSpace? {
-        var space = freeSpace()
+        // (waiting at a hold is waiting like for room)
+        var space = waitsAtHold() ? nil : freeSpace()
         while space == nil, !mustStopDecoding() {
             rendererContext.waiting.write { $0 = true }
             rendererContext.packetsSemaphore.wait()
             rendererContext.waiting.write { $0 = false }
-            space = freeSpace()
+            space = waitsAtHold() ? nil : freeSpace()
         }
-        return space
+        return space.map(cappedForHold)
     }
 
     /// The free frames that follow the used ones, or `nil` when the buffer is full.
@@ -879,7 +898,7 @@ final class AudioFileStreamProcessor {
     /// - Returns: The number of frames kept.
     private func trim(_ frames: UInt32, at start: UInt32) -> UInt32 {
         let gapless = trimmer?.admit(Int(frames)) ?? (drop: 0, keep: Int(frames))
-        let windowed = window?.admit(gapless.keep) ?? (drop: 0, keep: gapless.keep)
+        let windowed = window.admit(gapless.keep)
         let drop = gapless.drop + windowed.drop
         if drop > 0, windowed.keep > 0, let mData = rendererContext.audioBuffer.mData {
             let frameSize = Int(rendererContext.bufferContext.sizeInBytes)
@@ -922,7 +941,7 @@ final class AudioFileStreamProcessor {
               let sampleNumber = FlacFrameHeader.firstSampleNumber(in: packet, nominalBlockSize: format.mFramesPerPacket)
         else { return }
         entry.seekTime = Double(sampleNumber) / format.mSampleRate
-        window?.rebase(to: EntryWindow.frames(entry.seekTime, outputAudioFormat.mSampleRate))
+        window.rebase(to: EntryWindow.frames(entry.seekTime, outputAudioFormat.mSampleRate))
     }
 
     /// Fills the `AudioBuffer` with data as required

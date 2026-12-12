@@ -33,8 +33,9 @@ internal struct LoopTracking {
     mutating func record(_ url: URL, options: AudioEntryOptions = .default) {
         guard !played.contains(where: { $0.url == url }) else { return }
         var options = options
-        // a pass blends from no entry in particular
+        // a pass blends from no entry in particular, and nothing decides its end later
         options.crossfade = nil
+        options.holdTime = nil
         played.append(LoopEntryInfo(url: url, headers: [:], options: options))
     }
 }
