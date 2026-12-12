@@ -227,6 +227,28 @@ open class AudioPlayer {
     /// Renderer output only: the queue ended, stop once the end is heard. Guarded by `playerContext.entriesLock`.
     private var isFinishingQueue = false
     private var finishQueueToken = 0
+    /// Renderer output only: queues being rendered again (the output drops their old audio first).
+    /// A seek meanwhile waits for them. Guarded by `playerContext.entriesLock`.
+    private var rerendersInFlight = 0
+    /// Renderer output only: the last seek that waits for a queue rendered again. Guarded by
+    /// `playerContext.entriesLock`.
+    private var deferredSeek: Double?
+    /// Renderer output only: counts new items and stops, after which a queue being rendered again
+    /// leaves the buffers and the entry read alone. Guarded by `playerContext.entriesLock`.
+    private var restarts = 0
+    /// Whether the last restart kept the queue (`stop(clearQueue: false)`, `playNextInQueue`): the
+    /// entries of a queue being rendered again go back into it then. Guarded by `playerContext.entriesLock`.
+    private var lastRestartKeptQueue = false
+
+    /// Call on `serializationQueue`, where a queue being rendered again starts
+    private func noteRestart(keepingQueue: Bool) {
+        playerContext.entriesLock.withLock {
+            restarts += 1
+            lastRestartKeptQueue = keepingQueue
+            // (a seek waiting for a queue rendered again was for the item before)
+            deferredSeek = nil
+        }
+    }
 
     /// Renderer output only: finish reports waiting to be heard. Guarded by `playerContext.entriesLock`.
     private var unheardFinishReports: [FinishReport] = []
@@ -430,6 +452,7 @@ open class AudioPlayer {
 
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
+            noteRestart(keepingQueue: false)
             clearQueue()
             // Reset loop tracking when starting new playback
             loopTracking.write { $0 = LoopTracking() }
@@ -452,6 +475,7 @@ open class AudioPlayer {
     public func playNextInQueue() {
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
+            noteRestart(keepingQueue: true)
             enqueueGeneration += 1
             if entriesQueue.count(for: .upcoming) > 0 {
                 playerContext.setInternalState(to: .pendingNext)
@@ -499,6 +523,7 @@ open class AudioPlayer {
 
     public func removeFromQueue(url: URL) {
         var reopened: (previous: AudioEntry, next: AudioEntry?)?
+        var stopsPlaying = false
         let removed: AudioEntry? = serializationQueue.sync {
             if let item = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == url.absoluteString }) {
                 let previous = entryBefore(item)
@@ -506,9 +531,8 @@ open class AudioPlayer {
                 entriesQueue.remove(item: item, type: .upcoming)
                 reopened = previous.map { ($0, next) }
 
-                if playerContext.audioPlayingEntry?.id.id == item.id.id {
-                    stop(clearQueue: false)
-                }
+                // (stopped below: `stop` runs on this queue itself)
+                stopsPlaying = playerContext.audioPlayingEntry?.id.id == item.id.id
                 return item
             } else if let index = renderedAheadIndex(of: url) {
                 let entry = playerContext.entriesLock.withLock { itemsRenderedAhead()[index].entry }
@@ -519,6 +543,9 @@ open class AudioPlayer {
                 return entry
             }
             return nil
+        }
+        if stopsPlaying {
+            stop(clearQueue: false)
         }
         if let reopened {
             if let next = reopened.next {
@@ -630,6 +657,7 @@ open class AudioPlayer {
         // Capture what is being stopped now: the teardown below runs later on `sourceQueue`, and a
         // `play` or `queue` call made in the meantime must not be undone by it.
         let stoppedEntries = serializationQueue.sync { () -> (reading: AudioEntry?, playing: AudioEntry?) in
+            noteRestart(keepingQueue: !clearQueue)
             stopEngine(reason: .userAction)
             if clearQueue {
                 self.clearQueue()
@@ -705,7 +733,21 @@ open class AudioPlayer {
     /// - Parameter time: A `Double` value specifying the time of the requested seek in seconds
     public func seek(to time: Double) {
         if sampleBufferOutput != nil {
-            serializationQueue.sync { reclaimHeardEntryForSeek() }
+            // (a queue is rendered again on `serializationQueue` too: it starts before or after this)
+            let waits = serializationQueue.sync { () -> Bool in
+                let waits = playerContext.entriesLock.withLock { () -> Bool in
+                    guard rerendersInFlight > 0 else { return false }
+                    deferredSeek = time
+                    return true
+                }
+                if !waits { reclaimHeardEntryForSeek() }
+                return waits
+            }
+            if waits {
+                // the queue rendered again settles which entry is heard and what follows it
+                Logger.debug("seek waits for the queue rendered again", category: .generic)
+                return
+            }
         }
         guard let playingEntry = playerContext.audioPlayingEntry else {
             return
@@ -1529,7 +1571,7 @@ open class AudioPlayer {
     private func rerenderQueue(fromRenderedAhead index: Int, reorder: @escaping ([AudioEntry]) -> [AudioEntry]) {
         guard let sampleBufferOutput else { return }
         let kept = rendererContext.lock.withLock { rendererContext.keptBlends.filter { $0.tail?.isFilled == true } }
-        let plan = playerContext.entriesLock.withLock { () -> (start: Int64, entries: [AudioEntry], replay: PendingBlend?)? in
+        let plan = playerContext.entriesLock.withLock { () -> (start: Int64, entries: [AudioEntry], replay: PendingBlend?, restarts: Int)? in
             let ahead = itemsRenderedAhead()
             guard ahead.indices.contains(index) else { return nil }
             // the item before ends at `start`, the start of a blend into the item there: that one is
@@ -1549,14 +1591,15 @@ open class AudioPlayer {
                 playerContext.audioPlayingEntry = nil
                 isFinishingQueue = true
             }
-            return (ahead[index].start, reorder(ahead[index...].map(\.entry)), replay)
+            rerendersInFlight += 1
+            return (ahead[index].start, reorder(ahead[index...].map(\.entry)), replay, restarts)
         }
         guard let plan else { return }
         Logger.debug("rendering the queue again from \(plan.start)", category: .generic)
         // (a decoder waiting for room stops: it is dropped)
         checkRenderWaitingAndNotifyIfNeeded()
-        sampleBufferOutput.truncate(from: plan.start) { [weak self] truncated in
-            if truncated, let self, let replay = plan.replay {
+        sampleBufferOutput.truncate(from: plan.start) { [weak self] result in
+            if result == .truncated, let self, let replay = plan.replay {
                 // (on the output queue, before the end at the blend's start can be heard: it is not
                 // reported, the entry plays on)
                 self.playerContext.entriesLock.withLock {
@@ -1567,6 +1610,33 @@ open class AudioPlayer {
             }
             self?.sourceQueue.async {
                 guard let self else { return }
+                defer { self.endRerender() }
+                let restart = self.playerContext.entriesLock.withLock { () -> (happened: Bool, keptQueue: Bool) in
+                    (self.restarts != plan.restarts, self.lastRestartKeptQueue)
+                }
+                guard result != .flushed, !restart.happened else {
+                    // a new item or a stop came meanwhile (the reading entry and the buffers are its
+                    // own): the items rendered after the one taken out go back into a kept queue, else
+                    // they are not played
+                    self.rendererContext.rerendering.write { $0 = false }
+                    if restart.happened, restart.keptQueue {
+                        plan.entries.forEach { entry in
+                            entry.audioStreamState.processedDataFormat = false
+                            entry.reset()
+                        }
+                        self.entriesQueue.skip(items: plan.entries.reversed(), type: .upcoming)
+                        plan.entries.forEach { self.decideEndOfEntry(before: $0) }
+                    } else if !plan.entries.isEmpty {
+                        let ids = plan.entries.map(\.id)
+                        asyncOnMain { [weak self] in
+                            guard let self else { return }
+                            self.delegate?.audioPlayerDidCancel(player: self, queuedItems: ids)
+                        }
+                    }
+                    self.processSource()
+                    return
+                }
+                let truncated = result == .truncated
                 if let replay = plan.replay {
                     if truncated {
                         self.rendererContext.resetBuffers()
@@ -1614,6 +1684,18 @@ open class AudioPlayer {
                 self.processSource()
             }
         }
+    }
+
+    /// A queue rendered again is done: a seek that waited for it seeks now. Call on `sourceQueue`.
+    private func endRerender() {
+        let time = playerContext.entriesLock.withLock { () -> Double? in
+            rerendersInFlight -= 1
+            guard rerendersInFlight == 0 else { return nil }
+            defer { deferredSeek = nil }
+            return deferredSeek
+        }
+        guard let time, playerContext.internalState != .stopped else { return }
+        seek(to: time)
     }
 
     /// Renderer output only: the item heard may have finished rendering. To seek in it, make it the

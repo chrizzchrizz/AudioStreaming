@@ -368,10 +368,11 @@ extension PlayerLifecycleTests {
 /// A queue change after the renderer output rendered a blend ahead: it renders it again from the
 /// tail it kept.
 extension PlayerLifecycleSampleBufferTests {
-    private func playIntoRenderedBlend() throws -> (AudioPlayer, PlayerEventRecorder, start: Date, next: URL) {
+    private func playIntoRenderedBlend(flushQueueOnSeek: Bool = false) throws -> (AudioPlayer, PlayerEventRecorder, start: Date, next: URL) {
         let first = try makeToneFile(seconds: 8)
         let next = try makeToneFile(seconds: 2)
-        let player = AudioPlayer(configuration: AudioPlayerConfiguration(bufferSizeInSeconds: 10).with(outputMode: outputMode))
+        let player = AudioPlayer(configuration: AudioPlayerConfiguration(flushQueueOnSeek: flushQueueOnSeek, bufferSizeInSeconds: 10)
+            .with(outputMode: outputMode))
         player.volume = 0
         let recorder = PlayerEventRecorder()
         player.delegate = recorder
@@ -397,6 +398,71 @@ extension PlayerLifecycleSampleBufferTests {
         // (reported on the main queue, after the stop)
         XCTAssertTrue(waitUntil(1) { recorder.finished.count == 1 }, "events \(recorder.events)")
         XCTAssertTrue(recorder.errors.isEmpty, "\(recorder.errors)")
+    }
+
+    /// The next entry removed and a seek right after (as an app that takes the next entry out before
+    /// a seek): the seek wins over the queue rendered again, the entry plays on from there
+    func testRemovedAfterTheBlendWasRenderedThenASeekPlaysOn() throws {
+        for flush in [true, false] {
+            let (player, recorder, _, next) = try playIntoRenderedBlend(flushQueueOnSeek: flush)
+            defer { player.stop() }
+            // the seek comes while the output still drops the old audio
+            try XCTUnwrap(sampleBufferOutput(of: player)).delaysNextTruncation = 0.3
+            player.removeFromQueue(url: next)
+            player.seek(to: 0.5)
+
+            waitUntil(1.5) { false }
+            XCTAssertEqual(player.state, .playing, "flush \(flush), events \(recorder.events)")
+            // (the seek waits the 0.3 s too)
+            XCTAssertEqual(player.progress, 1.8, accuracy: 0.6, "flush \(flush), events \(recorder.events)")
+            XCTAssertTrue(recorder.finished.isEmpty, "flush \(flush), events \(recorder.events)")
+            // it ends at its end time, faded out alone
+            XCTAssertTrue(waitUntil(4) { player.state == .stopped }, "flush \(flush), events \(recorder.events)")
+            XCTAssertEqual(recorder.started.count, 1, "flush \(flush), events \(recorder.events)")
+            // (reported on the main queue, after the stop)
+            XCTAssertTrue(waitUntil(1) { recorder.finished.count == 1 }, "flush \(flush), events \(recorder.events)")
+            player.stop()
+        }
+    }
+
+    /// The URL playing is queued again and removed: the queued one goes and the player stops, without
+    /// waiting on itself
+    func testRemovingTheURLPlayingStops() throws {
+        // (read longer than the buffer holds: the URL queued again waits in the queue)
+        let file = try makeToneFile(seconds: 20)
+        let player = AudioPlayer(configuration: AudioPlayerConfiguration(bufferSizeInSeconds: 3).with(outputMode: outputMode))
+        player.volume = 0
+        let recorder = PlayerEventRecorder()
+        player.delegate = recorder
+        defer { player.stop() }
+        player.play(url: file)
+        XCTAssertTrue(waitUntil(5) { player.state == .playing && player.progress > 0.3 })
+        player.queue(url: file)
+        let returned = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            player.removeFromQueue(url: file)
+            returned.signal()
+        }
+        XCTAssertEqual(returned.wait(timeout: .now() + 3), .success)
+        XCTAssertTrue(waitUntil(3) { player.state == .stopped }, "events \(recorder.events)")
+    }
+
+    /// The next entry removed and another item played right after, while the output still drops the
+    /// old audio: the new item plays, nothing of the old queue comes back
+    func testRemovedAfterTheBlendWasRenderedThenANewItemPlays() throws {
+        let (player, recorder, _, next) = try playIntoRenderedBlend()
+        defer { player.stop() }
+        try XCTUnwrap(sampleBufferOutput(of: player)).delaysNextTruncation = 0.3
+        let other = try makeToneFile(seconds: 6)
+        player.removeFromQueue(url: next)
+        player.play(url: other)
+
+        XCTAssertTrue(waitUntil(3) { recorder.started.last == other.absoluteString }, "events \(recorder.events)")
+        waitUntil(1.5) { false }
+        XCTAssertEqual(player.state, .playing, "events \(recorder.events)")
+        XCTAssertGreaterThan(player.progress, 0.8, "events \(recorder.events)")
+        XCTAssertEqual(recorder.started.count, 2, "events \(recorder.events)")
+        XCTAssertFalse(recorder.started.contains(next.absoluteString), "events \(recorder.events)")
     }
 
     /// Another next entry with the same crossfade: the blend comes at its start again, into it

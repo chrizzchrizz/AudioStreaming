@@ -114,6 +114,12 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var pendingFailure: Error??
     /// Makes the next partial flush fail, for tests
     var failsNextPartialFlush = false
+    /// Delays the completion of the next truncation by this many seconds, for tests
+    var delaysNextTruncation: TimeInterval? {
+        get { lock.withLock { truncationDelay } }
+        set { lock.withLock { truncationDelay = newValue } }
+    }
+    private var truncationDelay: TimeInterval?
     private var pendingEvents = [PendingEvent]()
     private var notificationObservers = [NSObjectProtocol]()
     private var sessionObserver: NSObjectProtocol?
@@ -306,34 +312,82 @@ final class SampleBufferAudioOutput: AudioOutput {
         }
     }
 
+    enum TruncationResult {
+        /// The audio from the frame on is dropped
+        case truncated
+        /// The frame was heard already: nothing is dropped
+        case alreadyHeard
+        /// A flush came first: the frame's timeline is gone, nothing of it is left to drop
+        case flushed
+    }
+
     /// Drops the audio rendered from `frame` on and keeps what comes before. Rendering continues from `frame`.
     ///
     /// Events after `frame`, or starting at `frame`, are dropped. `completion` runs on the output queue
-    /// with `false` if `frame` was already heard (nothing is dropped then).
-    func truncate(from frame: Int64, completion: @escaping (_ truncated: Bool) -> Void) {
+    /// with what happened.
+    func truncate(from frame: Int64, completion: @escaping (TruncationResult) -> Void) {
+        // `frame` is on this timeline; a flush starts another one
+        let timeline = lock.withLock { generation }
         queue.async { [weak self] in
             guard let self else { return }
-            guard frame > self.currentFrame, frame <= self.lock.withLock({ self.enqueuedEndFrame }) else {
-                completion(false)
-                return
+            let completion = { [weak self] (result: TruncationResult) in
+                let delay = self?.lock.withLock { () -> TimeInterval? in
+                    defer { self?.truncationDelay = nil }
+                    return self?.truncationDelay
+                }
+                guard let self, let delay else {
+                    completion(result)
+                    return
+                }
+                self.queue.asyncAfter(deadline: .now() + delay) { completion(result) }
             }
-            let renderedAfter = self.lock.withLock { self.enqueuedEndFrame > frame }
-            let version = self.lock.withLock { () -> Int in
+            let heard = self.currentFrame
+            enum Start { case flushed, alreadyHeard, truncating(version: Int, renderedAfter: Bool) }
+            // checked and changed in one step: a flush from another thread comes before or after it
+            let start = self.lock.withLock { () -> Start in
+                guard self.generation == timeline else { return .flushed }
+                guard frame > heard, frame <= self.enqueuedEndFrame else { return .alreadyHeard }
+                let renderedAfter = self.enqueuedEndFrame > frame
                 self.truncation += 1
                 self.enqueuedEndFrame = frame
                 self.contentSpans.removeAll { $0.start >= frame }
                 self.contentTotal = self.contentSpans.last.map { $0.contentBefore + $0.content } ?? self.contentTotal
-                return self.truncation
+                return .truncating(version: self.truncation, renderedAfter: renderedAfter)
+            }
+            // now, not once the renderer is done: a flush meanwhile would deliver them. (A flush
+            // since the call is applied after this block, so the events are still the old timeline's.)
+            let version: Int, renderedAfter: Bool
+            switch start {
+            case .flushed:
+                self.dropEvents(after: frame)
+                completion(.flushed)
+                return
+            case .alreadyHeard:
+                completion(.alreadyHeard)
+                return
+            case let .truncating(truncation, rendered):
+                (version, renderedAfter) = (truncation, rendered)
             }
             self.stopRequestingData()
+            self.dropEvents(after: frame)
             guard renderedAfter else {
                 self.applyTruncation(version: version, from: frame)
-                completion(true)
+                // (a flush since the step above: the audio before `frame` is gone too)
+                let flushed = self.lock.withLock { self.generation != timeline }
+                completion(flushed ? .flushed : .truncated)
                 self.requestData()
                 return
             }
             let finish = { [weak self] (succeeded: Bool) in
                 guard let self else { return }
+                guard self.lock.withLock({ self.generation == timeline }) else {
+                    // flushed while the renderer dropped the audio: `frame` is not on the new timeline,
+                    // which has none of the old audio and events
+                    self.lock.withLock { self.appliedTruncation = max(self.appliedTruncation, version) }
+                    completion(.flushed)
+                    self.requestData()
+                    return
+                }
                 self.applyTruncation(version: version, from: frame)
                 if !succeeded {
                     // the renderer kept everything (too close to what is heard): flush all of it and
@@ -343,7 +397,7 @@ final class SampleBufferAudioOutput: AudioOutput {
                     self.renderer.flush()
                     self.enqueueHistory(from: self.synchronizer.currentTime())
                 }
-                completion(true)
+                completion(.truncated)
                 self.requestData()
             }
             if self.failsNextPartialFlush {
@@ -371,16 +425,21 @@ final class SampleBufferAudioOutput: AudioOutput {
             historyFrames -= Int64(CMSampleBufferGetNumSamples(last) - CMSampleBufferGetNumSamples(head))
             history[history.count - 1] = head
         }
-        let (dropped, kept) = (pendingEvents.filter { $0.frame > frame || ($0.frame == frame && $0.startsAtFrame) },
-                               pendingEvents.filter { !($0.frame > frame || ($0.frame == frame && $0.startsAtFrame)) })
-        dropped.forEach { event in event.observer.map { synchronizer.removeTimeObserver($0) } }
-        pendingEvents = kept
+        dropEvents(after: frame)
         removeStallObserver()
         isEndOfStream = false
         lock.withLock {
             appliedTruncation = max(appliedTruncation, version)
         }
         nextFilterFrame = min(nextFilterFrame, frame)
+    }
+
+    /// Drops the events after `frame`, and those starting at it.
+    private func dropEvents(after frame: Int64) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let isDropped = { (event: PendingEvent) in event.frame > frame || (event.frame == frame && event.startsAtFrame) }
+        pendingEvents.filter(isDropped).forEach { event in event.observer.map { synchronizer.removeTimeObserver($0) } }
+        pendingEvents.removeAll(where: isDropped)
     }
 
     /// No more audio is coming: let the clock run past the end instead of stalling.
