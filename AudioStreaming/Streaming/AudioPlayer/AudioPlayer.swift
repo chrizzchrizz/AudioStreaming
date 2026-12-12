@@ -364,7 +364,16 @@ open class AudioPlayer {
     /// - parameter url: A `URL` specifying the audio context to be played.
     /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
     public func play(url: URL, headers: [String: String]) {
-        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
+        play(url: url, headers: headers, options: .default)
+    }
+
+    /// Starts the audio playback for the given URL
+    ///
+    /// - parameter url: A `URL` specifying the audio context to be played.
+    /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
+    /// - parameter options: Where the entry starts and ends, and its gain.
+    public func play(url: URL, headers: [String: String], options: AudioEntryOptions) {
+        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers, options: options)
         play(audioEntry: audioEntry)
     }
     
@@ -487,8 +496,35 @@ open class AudioPlayer {
     /// - Parameter url: A `URL` specifying the audio content to be played.
     /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
     public func queue(url: URL, headers: [String: String], after afterUrl: URL? = nil) {
-        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
+        queue(url: url, headers: headers, options: .default, after: afterUrl)
+    }
+
+    /// Queues the specified URL
+    ///
+    /// - Parameter url: A `URL` specifying the audio content to be played.
+    /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
+    /// - parameter options: Where the entry starts and ends, and its gain.
+    public func queue(url: URL, headers: [String: String], options: AudioEntryOptions, after afterUrl: URL? = nil) {
+        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers, options: options)
         queue(audioEntry: audioEntry, after: afterUrl)
+    }
+
+    /// Changes the gain of the entries for `url`: playing, read or queued, all of them (the same URL is
+    /// the same audio, e.g. a new replay gain setting). It applies to the audio rendered from now on;
+    /// the renderer output plays what it rendered ahead at the old gain, so it is no way to fade.
+    ///
+    /// - parameter gain: 0…1, see `AudioEntryOptions.gain`.
+    public func setGain(_ gain: Float, for url: URL) {
+        let id = url.absoluteString
+        let entries = serializationQueue.sync {
+            // (entries rendered ahead before the playing one are rendered already)
+            playerContext.entriesLock.withLock {
+                [playerContext.audioPlayingEntry, playerContext.audioReadingEntry].compactMap { $0 }
+            } + entriesQueue.items(type: .upcoming) + entriesQueue.items(type: .buffering)
+        }
+        for entry in entries where entry.id.id == id {
+            entry.gain = gain
+        }
     }
 
     /// Queues the specified URLs
@@ -1055,7 +1091,7 @@ open class AudioPlayer {
         if let nextEntry = nextEntry {
             if !isPlayingSameItemProbablySeek {
                 nextEntry.lock.withLock {
-                    nextEntry.seekTime = 0
+                    nextEntry.seekTime = nextEntry.options.startTime
                 }
                 nextEntry.seekRequest.lock.withLock {
                     nextEntry.seekRequest.requested = false
@@ -1067,7 +1103,7 @@ open class AudioPlayer {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, options: entry.options) }
                 }
             }
             
@@ -1100,7 +1136,7 @@ open class AudioPlayer {
                 
                 // For .all mode, track the STARTING entry to preserve queue order
                 if case .all = loopMode, let url = URL(string: nextEntry.id.id) {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, options: nextEntry.options) }
                 }
 
                 notifyWhenHeard(at: position, startsAtPosition: true) { [weak self] in
@@ -1114,7 +1150,7 @@ open class AudioPlayer {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, options: entry.options) }
                 }
             }
             
@@ -1387,7 +1423,7 @@ open class AudioPlayer {
         // For .all mode, track the last entry before checking if we should loop
         // This ensures the complete queue is captured for re-queueing
         if case .all = loopMode, let url = URL(string: entry.id.id) {
-            loopTracking.write { $0.record(url) }
+            loopTracking.write { $0.record(url, options: entry.options) }
         }
         
         switch loopMode {
@@ -1410,7 +1446,7 @@ open class AudioPlayer {
             loopTracking.write { $0.iteration += 1 }
             
             // Re-create the entry and enqueue for playback
-            let newEntry = entryProvider.provideAudioEntry(url: url, headers: [:])
+            let newEntry = entryProvider.provideAudioEntry(url: url, headers: [:], options: entry.options)
             newEntry.delegate = self
             entriesQueue.enqueue(item: newEntry, type: .upcoming)
             
@@ -1436,7 +1472,8 @@ open class AudioPlayer {
                 
                 // Re-create all played entries and enqueue as upcoming
                 for entryInfo in entriesToRequeue {
-                    let newEntry = entryProvider.provideAudioEntry(url: entryInfo.url, headers: entryInfo.headers)
+                    let newEntry = entryProvider.provideAudioEntry(url: entryInfo.url, headers: entryInfo.headers,
+                                                                   options: entryInfo.options)
                     newEntry.delegate = self
                     entriesQueue.enqueue(item: newEntry, type: .upcoming)
                 }
@@ -1472,6 +1509,9 @@ extension AudioPlayer: AudioStreamSourceDelegate {
 
             if playerContext.audioReadingEntry == nil {
                 source.close()
+            } else if fileStreamProcessor.reachedEntryEnd {
+                // the end its options ask for: end it as if its stream ended
+                finishReading(source: source, atEntryEnd: true)
             }
         }
     }
@@ -1482,6 +1522,11 @@ extension AudioPlayer: AudioStreamSourceDelegate {
     }
 
     public func endOfFileOccurred(source: CoreAudioStreamSource) {
+        finishReading(source: source, atEntryEnd: false)
+    }
+
+    /// The reading entry's stream ended, or (`atEntryEnd`) the entry reached the end its options ask for.
+    private func finishReading(source: CoreAudioStreamSource, atEntryEnd: Bool) {
         let hasSameSource = playerContext.audioReadingEntry?.has(same: source) ?? false
         guard playerContext.audioReadingEntry == nil || hasSameSource else {
             source.delegate = nil
@@ -1501,9 +1546,14 @@ extension AudioPlayer: AudioStreamSourceDelegate {
             return
         }
 
-        // Deliver the last packets (FLAC finds packet boundaries by sync words, so the final one waits
-        // for the flush) and the frames the converter still holds, before the last frame is marked
-        fileStreamProcessor.finishStream()
+        if atEntryEnd {
+            // the rest of the stream is not read
+            fileStreamProcessor.finishStreamAtEntryEnd()
+        } else {
+            // Deliver the last packets (FLAC finds packet boundaries by sync words, so the final one waits
+            // for the flush) and the frames the converter still holds, before the last frame is marked
+            fileStreamProcessor.finishStream()
+        }
 
         readingEntry.lock.lock()
         readingEntry.framesState.lastFrameQueued = readingEntry.framesState.queued

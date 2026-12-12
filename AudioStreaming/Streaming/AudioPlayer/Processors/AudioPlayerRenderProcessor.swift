@@ -30,6 +30,10 @@ final class AudioPlayerRenderProcessor: NSObject {
     private var inputFramesInCurrentRender: Int64 = 0
     /// Where, in the current render, the entry reported by `audioFinishedPlaying` ends
     private(set) var finishedEntryFrameOffset: Int64 = 0
+    /// The entry and gain applied last, so a gain change of the same entry ramps instead of jumping
+    /// (the entry's serial, not a weak reference: no side table is made on the render thread)
+    private var gainEntry: UInt64?
+    private var appliedGain: Float = 1
 
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
@@ -255,10 +259,15 @@ final class AudioPlayerRenderProcessor: NSObject {
 
         currentPlayingEntry.framesState.played += Int(framesPlayedForCurrent)
         extraFramesPlayedNotAssigned = Int(totalFramesCopied) - framesPlayedForCurrent
+        let currentGain = currentPlayingEntry.gainLocked
 
         let lastFramePlayed = currentPlayingEntry.framesState.played == currentPlayingEntry.framesState.lastFrameQueued
 
         currentPlayingEntry.lock.unlock()
+        let gainSamples = isMuted ? nil : bufferList.mBuffers.mData?.assumingMemoryBound(to: Float.self)
+        applyGain(currentGain, of: currentPlayingEntry, to: gainSamples, at: 0, frames: framesPlayedForCurrent)
+        var lastGain = currentGain
+        var lastGainEntry = currentPlayingEntry
         if signal || lastFramePlayed {
             playerContext.entriesLock.lock()
             let entry = playerContext.audioPlayingEntry
@@ -283,6 +292,11 @@ final class AudioPlayerRenderProcessor: NSObject {
 
                         newEntry.framesState.played += framesPlayedForCurrent
                         assignedFrames += Int64(framesPlayedForCurrent)
+                        let newGain = newEntry.gainLocked
+                        applyGain(newGain, of: newEntry, to: gainSamples,
+                                  at: Int(assignedFrames) - framesPlayedForCurrent, frames: framesPlayedForCurrent)
+                        lastGain = newGain
+                        lastGainEntry = newEntry
 
                         if framesState.played == framesState.lastFrameQueued {
                             newEntry.lock.unlock()
@@ -304,11 +318,44 @@ final class AudioPlayerRenderProcessor: NSObject {
             }
         }
 
+        // frames not assigned to an entry yet take the last one's gain
+        if extraFramesPlayedNotAssigned > 0 {
+            applyGain(lastGain, of: lastGainEntry, to: gainSamples,
+                      at: Int(totalFramesCopied) - extraFramesPlayedNotAssigned, frames: extraFramesPlayedNotAssigned)
+        }
+
         rendererContext.inOutAudioBufferList[0].mBuffers.mData = bufferList.mBuffers.mData
         rendererContext.inOutAudioBufferList[0].mBuffers.mDataByteSize = bufferList.mBuffers.mDataByteSize
         rendererContext.inOutAudioBufferList[0].mBuffers.mNumberChannels = outputAudioFormat.mChannelsPerFrame
 
         return UnsafePointer(rendererContext.inOutAudioBufferList)
+    }
+
+    /// Multiplies the copied frames of `entry` with its gain. A gain change of the entry it applied to
+    /// last ramps over these frames, so it doesn't click; a new entry starts at its gain.
+    private func applyGain(_ gain: Float, of entry: AudioEntry, to samples: UnsafeMutablePointer<Float>?,
+                           at frame: Int, frames: Int)
+    {
+        guard frames > 0, frame >= 0 else { return }
+        let from = entry.serial == gainEntry ? appliedGain : gain
+        gainEntry = entry.serial
+        appliedGain = gain
+        guard let samples else { return }
+        let channels = Int(outputAudioFormat.mChannelsPerFrame)
+        Self.scale(samples + frame * channels, frames: frames, channels: channels, from: from, to: gain)
+    }
+
+    /// Scales interleaved frames by a gain going linearly from `from` to `to`.
+    static func scale(_ samples: UnsafeMutablePointer<Float>, frames: Int, channels: Int, from: Float, to: Float) {
+        guard from != 1 || to != 1 else { return }
+        let step = (to - from) / Float(frames)
+        for frame in 0 ..< frames {
+            let gain = from + step * Float(frame + 1)
+            let base = frame * channels
+            for channel in 0 ..< channels {
+                samples[base + channel] *= gain
+            }
+        }
     }
 
     func render(

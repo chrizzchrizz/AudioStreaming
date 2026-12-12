@@ -21,6 +21,34 @@ class AudioEntry {
 
     let id: AudioEntryId
 
+    /// Unique per entry made in this process, unlike its address, which a later entry may reuse
+    let serial: UInt64 = AudioEntry.makeSerial()
+
+    private static let nextSerial = Atomic<UInt64>(0)
+
+    private static func makeSerial() -> UInt64 {
+        var serial: UInt64 = 0
+        nextSerial.write {
+            $0 += 1
+            serial = $0
+        }
+        return serial
+    }
+
+    /// Where the entry starts and ends; see `AudioEntryOptions`
+    let options: AudioEntryOptions
+
+    /// The gain applied to the entry's samples, read by the render step (under `lock`)
+    var gain: Float {
+        get { lock.withLock { _gain } }
+        set { lock.withLock { _gain = min(1, max(0, newValue)) } }
+    }
+
+    private var _gain: Float
+
+    /// `gain` for a caller that holds `lock`
+    var gainLocked: Float { _gain }
+
     /// The sample rate from the `audioStreamFormat`
     var sampleRate: Float
 
@@ -67,12 +95,16 @@ class AudioEntry {
     private let source: CoreAudioStreamSource
     private let outputAudioFormat: AVAudioFormat
 
-    init(source: CoreAudioStreamSource, entryId: AudioEntryId, outputAudioFormat: AVAudioFormat) {
+    init(source: CoreAudioStreamSource, entryId: AudioEntryId, outputAudioFormat: AVAudioFormat,
+         options: AudioEntryOptions = .default)
+    {
         self.source = source
         self.outputAudioFormat = outputAudioFormat
         id = entryId
+        self.options = options
+        _gain = options.gain
 
-        seekTime = 0.0
+        seekTime = options.startTime
         seekRequest = SeekRequest()
         processedPacketsState = ProcessedPacketsState()
         framesState = EntryFramesState()

@@ -64,6 +64,8 @@ final class AudioFileStreamProcessor {
     private var packetTable: AudioFilePacketTableInfo?
     /// Drops the priming and remainder frames of the reading entry's stream, and the frames before a seek's target
     private var trimmer: GaplessTrimmer?
+    /// Keeps the reading entry's frames between the start and end its options ask for
+    private var window: EntryWindow?
     /// Assume the usual encoder delay for streams that carry no gapless info
     private let assumeEncoderDelay: Bool
     /// The type of the reading entry's file, `kAudioFileStreamProperty_FileFormat`
@@ -130,9 +132,13 @@ final class AudioFileStreamProcessor {
     /// - Returns: An `OSStatus` value indicating if an error occurred or not.
 
     func openFileStream(with fileHint: AudioFileTypeID) -> OSStatus {
+        window = playerContext.audioReadingEntry.map {
+            EntryWindow(options: $0.options, sampleRate: outputAudioFormat.mSampleRate)
+        }
         // Check if this is an Ogg Vorbis file
         if fileHint == kAudioFileOggType {
             isProcessingOggVorbis = true
+            oggVorbisProcessor.window = window
             return noErr
         } else {
             isProcessingOggVorbis = false
@@ -256,6 +262,10 @@ final class AudioFileStreamProcessor {
             oggVorbisProcessor.finishStream()
             return
         }
+        guard !reachedEntryEnd else {
+            finishStreamAtEntryEnd()
+            return
+        }
         let flushStatus = flushRemainingPackets()
         if flushStatus != noErr {
             Logger.debug("Failed to flush remaining packets at EOF: \(flushStatus)", category: .generic)
@@ -266,6 +276,28 @@ final class AudioFileStreamProcessor {
         drain(converter)
         releaseHeldBackFrames()
         AudioConverterReset(converter)
+    }
+
+    /// Whether the reading entry reached the end its options ask for: the player then ends it as if
+    /// its stream ended (`finishStreamAtEntryEnd()`), without reading the rest.
+    var reachedEntryEnd: Bool {
+        if isProcessingOggVorbis {
+            return oggVorbisProcessor.window?.reachedEnd ?? false
+        }
+        return window?.reachedEnd ?? false
+    }
+
+    /// Ends the reading entry at the end its options ask for: the frames held back are all before
+    /// it and are released, what the parser and converter still hold is after it and is dropped.
+    ///
+    /// Call it before the entry's last queued frame is set.
+    func finishStreamAtEntryEnd() {
+        guard !isProcessingOggVorbis else { return }
+        tailTrim = .none
+        releaseHeldBackFrames()
+        if let audioConverter {
+            AudioConverterReset(audioConverter)
+        }
     }
 
     /// Decodes what the converter holds after its last input.
@@ -345,6 +377,8 @@ final class AudioFileStreamProcessor {
             AudioConverterReset(converted)
         }
 
+        window = EntryWindow(options: readingEntry.options, sampleRate: outputAudioFormat.mSampleRate,
+                             seekTime: readingEntry.lock.withLock { readingEntry.seekTime })
         readingEntry.reset()
         readingEntry.seek(at: Int(seekByteOffset))
         parserByteOffset = seekByteOffset
@@ -679,6 +713,8 @@ final class AudioFileStreamProcessor {
     ) {
         guard let entry = playerContext.audioReadingEntry else { return }
         guard entry.audioStreamState.processedDataFormat else { return }
+        // past the entry's end: the player ends it once the parser returns
+        guard !reachedEntryEnd else { return }
 
         guard let converter = audioConverter else {
             Logger.error("Couldn't find audio converter", category: .audioRendering)
@@ -726,7 +762,7 @@ final class AudioFileStreamProcessor {
         // `.processed`: the free space is full and packets are left, so wait for the renderer and go on.
         // `.done`: all packets of this callback are decoded.
         var status = AudioConvertStatus.processed.rawValue
-        while status == AudioConvertStatus.processed.rawValue, let space = waitForFreeSpace() {
+        while status == AudioConvertStatus.processed.rawValue, !reachedEntryEnd, let space = waitForFreeSpace() {
             status = decode(with: converter, convertInfo: &convertInfo, into: space).status
         }
         if status != AudioConvertStatus.processed.rawValue, status != AudioConvertStatus.done.rawValue {
@@ -822,18 +858,21 @@ final class AudioFileStreamProcessor {
         return (status, 0)
     }
 
-    /// Drops the decoded frames outside the stream's audio, moving the kept ones to `start`.
-    /// The frames are not committed yet, so the renderer doesn't read them while they move.
+    /// Drops the decoded frames outside the stream's audio and outside the entry's window, moving
+    /// the kept ones to `start`. The frames are not committed yet, so the renderer doesn't read them
+    /// while they move.
     ///
     /// - Returns: The number of frames kept.
     private func trim(_ frames: UInt32, at start: UInt32) -> UInt32 {
-        guard let split = trimmer?.admit(Int(frames)) else { return frames }
-        if split.drop > 0, split.keep > 0, let mData = rendererContext.audioBuffer.mData {
+        let gapless = trimmer?.admit(Int(frames)) ?? (drop: 0, keep: Int(frames))
+        let windowed = window?.admit(gapless.keep) ?? (drop: 0, keep: gapless.keep)
+        let drop = gapless.drop + windowed.drop
+        if drop > 0, windowed.keep > 0, let mData = rendererContext.audioBuffer.mData {
             let frameSize = Int(rendererContext.bufferContext.sizeInBytes)
             let kept = mData + Int(start) * frameSize
-            memmove(kept, kept + split.drop * frameSize, split.keep * frameSize)
+            memmove(kept, kept + drop * frameSize, windowed.keep * frameSize)
         }
-        return UInt32(split.keep)
+        return UInt32(windowed.keep)
     }
 
     /// Resets the converter and raises `.codecError`.
@@ -869,6 +908,7 @@ final class AudioFileStreamProcessor {
               let sampleNumber = FlacFrameHeader.firstSampleNumber(in: packet, nominalBlockSize: format.mFramesPerPacket)
         else { return }
         entry.seekTime = Double(sampleNumber) / format.mSampleRate
+        window?.rebase(to: EntryWindow.frames(entry.seekTime, outputAudioFormat.mSampleRate))
     }
 
     /// Fills the `AudioBuffer` with data as required
