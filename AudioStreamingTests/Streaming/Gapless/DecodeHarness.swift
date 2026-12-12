@@ -108,6 +108,9 @@ final class DecodeHarness {
     private var errors: [AudioPlayerError] = []
     /// The entry of the last fixture decoded
     private(set) var lastEntry: AudioEntry?
+    /// The bytes parsed of the last fixture, and whether it ended at its end time
+    private(set) var lastParsedBytes = 0
+    private(set) var lastEndedAtEndTime = false
 
     /// - parameter bufferSeconds: Size of the ring buffer; a small one makes the decoder wait for space often.
     /// - parameter consumeFramesPerPass: Frames the consumer takes per pass, like one render slice.
@@ -137,7 +140,10 @@ final class DecodeHarness {
     /// Decodes the fixtures back to back, as queued entries, and returns every frame the decoder committed.
     /// - parameter seek: Seeks the first fixture to `time` once `afterBytes` of it are parsed, as
     ///   `AudioPlayer` does, and drops what was decoded before.
-    func decode(_ names: [String], chunkSize: Int = 4096, seek: (time: Double, afterBytes: Int)? = nil) throws -> [Float] {
+    /// - parameter options: The options of each fixture's entry; an entry that reaches its end time
+    ///   is ended as `AudioPlayer` does, without parsing the rest.
+    func decode(_ names: [String], chunkSize: Int = 4096, seek: (time: Double, afterBytes: Int)? = nil,
+                options: [AudioEntryOptions] = []) throws -> [Float] {
         let fixtures = try names.map { (name: $0, data: try GaplessFixture.data($0)) }
         let decoderFinished = Atomic<Bool>(false)
         let consumerDone = DispatchSemaphore(value: 0)
@@ -150,9 +156,10 @@ final class DecodeHarness {
         consumer.qualityOfService = .userInteractive
         consumer.start()
 
-        for fixture in fixtures {
+        for (index, fixture) in fixtures.enumerated() {
             let source = StubAudioSource(length: fixture.data.count, audioFileHint: GaplessFixture.hint(for: fixture.name))
-            let entry = AudioEntry(source: source, entryId: AudioEntryId(id: fixture.name), outputAudioFormat: outputFormat)
+            let entry = AudioEntry(source: source, entryId: AudioEntryId(id: fixture.name), outputAudioFormat: outputFormat,
+                                   options: options.indices.contains(index) ? options[index] : .default)
             lastEntry = entry
             playerContext.entriesLock.withLock {
                 playerContext.audioReadingEntry = entry
@@ -163,7 +170,8 @@ final class DecodeHarness {
 
             var offset = 0
             var pendingSeek = fixture.name == names.first ? seek : nil
-            while offset < fixture.data.count {
+            var reachedEnd = false
+            while offset < fixture.data.count, !reachedEnd {
                 let chunk = fixture.data.subdata(in: offset ..< min(offset + chunkSize, fixture.data.count))
                 let status = processor.parseFileStreamBytes(data: chunk)
                 XCTAssertEqual(status, noErr, "parse failed for \(fixture.name) at \(offset)")
@@ -174,8 +182,15 @@ final class DecodeHarness {
                     offset = self.seek(entry, source: source, to: request.time)
                     XCTAssertNotEqual(offset, parsed, "seek of \(fixture.name) didn't move the source")
                 }
+                reachedEnd = processor.reachedEntryEnd
             }
-            endOfStream()
+            lastParsedBytes = min(offset, fixture.data.count)
+            lastEndedAtEndTime = reachedEnd
+            if reachedEnd {
+                processor.finishStreamAtEntryEnd()
+            } else {
+                endOfStream()
+            }
         }
         processor.closeFileStreamIfNeeded()
 

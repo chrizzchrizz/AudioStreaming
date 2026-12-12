@@ -14,6 +14,11 @@ import OSLog
 final class OggVorbisStreamProcessor {
     /// The callback to notify when processing is complete or an error occurs
     var processorCallback: ((FileStreamProcessorEffect) -> Void)?
+
+    /// Keeps the reading entry's frames between the start and end its options ask for (the file stream processor's)
+    let window: SharedEntryWindow
+    /// Whether decoding waits at the reading entry's hold now
+    private let waitsAtHold: () -> Bool
     
     // MARK: - Constants
     
@@ -59,10 +64,14 @@ final class OggVorbisStreamProcessor {
     ///   - outputAudioFormat: The output audio format
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
-         outputAudioFormat: AudioStreamBasicDescription) {
+         outputAudioFormat: AudioStreamBasicDescription,
+         window: SharedEntryWindow = SharedEntryWindow(),
+         waitsAtHold: @escaping () -> Bool = { false }) {
         self.playerContext = playerContext
         self.rendererContext = rendererContext
         self.outputAudioFormat = outputAudioFormat
+        self.window = window
+        self.waitsAtHold = waitsAtHold
     }
     
     deinit {
@@ -431,7 +440,17 @@ final class OggVorbisStreamProcessor {
     ///   a new entry); the callers then stop decoding as well
     @discardableResult
     private func write(_ outputBuffer: AVAudioPCMBuffer) -> Bool {
-        let needed = outputBuffer.frameLength
+        // past the entry's end nothing more is decoded: the player ends it
+        guard !window.reachedEnd else { return false }
+        let decoded = Int(outputBuffer.frameLength)
+        // counted once the frames are written: a stop or seek while waiting for room writes nothing
+        let windowed = window.peek(decoded)
+        guard windowed.keep > 0 else {
+            _ = window.admit(decoded)
+            return !window.reachedEnd
+        }
+        let skipped = windowed.drop
+        let needed = UInt32(windowed.keep)
         while true {
             rendererContext.lock.lock()
             let currentUsed = rendererContext.bufferContext.frameUsedCount
@@ -442,7 +461,8 @@ final class OggVorbisStreamProcessor {
                 return false
             }
             // A block larger than the whole buffer cannot wait for room: copy what fits
-            if currentTotal - currentUsed >= min(needed, currentTotal) {
+            // (waiting at a hold is waiting like for room)
+            if currentTotal - currentUsed >= min(needed, currentTotal), !waitsAtHold() {
                 break
             }
             if isStopping {
@@ -469,12 +489,16 @@ final class OggVorbisStreamProcessor {
         let currentUsed = rendererContext.bufferContext.frameUsedCount
         rendererContext.lock.unlock()
         
+        // (frames that don't fit are lost, but the audio's time passes over them)
+        _ = window.admit(decoded)
+
         // Calculate actual space available
         let actualFramesLeft = totalFrameCount - currentUsed
         let framesToCopy = min(needed, actualFramesLeft)
         
-        guard let sourceData = outputBuffer.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: UInt8.self) else { return false }
         let bytesPerFrame = Int(rendererContext.bufferContext.sizeInBytes)
+        guard let sourceData = outputBuffer.audioBufferList.pointee.mBuffers.mData?
+            .assumingMemoryBound(to: UInt8.self).advanced(by: skipped * bytesPerFrame) else { return false }
         let destData = rendererContext.audioBuffer.mData?.assumingMemoryBound(to: UInt8.self)
         
         if currentEnd >= start {

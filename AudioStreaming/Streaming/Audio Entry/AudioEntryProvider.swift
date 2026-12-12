@@ -8,6 +8,7 @@ import AVFoundation
 protocol AudioEntryProviding {
     func provideAudioEntry(url: URL, httpMethod: String?, httpBody: Data?, headers: [String: String]) -> AudioEntry
     func provideAudioEntry(url: URL, headers: [String: String]) -> AudioEntry
+    func provideAudioEntry(url: URL, headers: [String: String], options: AudioEntryOptions) -> AudioEntry
     func provideAudioEntry(url: URL) -> AudioEntry
 }
 
@@ -26,10 +27,15 @@ final class AudioEntryProvider: AudioEntryProviding {
     }
 
     func provideAudioEntry(url: URL, headers: [String: String]) -> AudioEntry {
+        provideAudioEntry(url: url, headers: headers, options: .default)
+    }
+
+    func provideAudioEntry(url: URL, headers: [String: String], options: AudioEntryOptions) -> AudioEntry {
         let source = self.source(for: url, httpMethod: nil, httpBody: nil, headers: headers)
         return AudioEntry(source: source,
                           entryId: AudioEntryId(id: url.absoluteString),
-                          outputAudioFormat: outputAudioFormat)
+                          outputAudioFormat: outputAudioFormat,
+                          options: options)
     }
     
     func provideAudioEntry(url: URL, httpMethod: String?, httpBody: Data?, headers: [String: String]) -> AudioEntry {

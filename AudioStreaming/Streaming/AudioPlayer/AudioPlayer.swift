@@ -210,6 +210,11 @@ open class AudioPlayer {
     /// Renderer output only: item changes rendered but maybe not heard yet, in order.
     /// Guarded by `playerContext.entriesLock`.
     private var heardTransitions: [HeardTransition] = []
+    /// Reading waits at a hold only while more than this many seconds are decoded and not heard yet
+    let holdMinimumLead = Atomic<Double>(15)
+
+    /// The entry read to its end last, whose audio the next one read follows (source queue)
+    private weak var lastEntryRead: AudioEntry?
     private struct HeardTransition {
         /// The item heard until `frame`
         let previous: AudioEntry
@@ -222,6 +227,28 @@ open class AudioPlayer {
     /// Renderer output only: the queue ended, stop once the end is heard. Guarded by `playerContext.entriesLock`.
     private var isFinishingQueue = false
     private var finishQueueToken = 0
+    /// Renderer output only: queues being rendered again (the output drops their old audio first).
+    /// A seek meanwhile waits for them. Guarded by `playerContext.entriesLock`.
+    private var rerendersInFlight = 0
+    /// Renderer output only: the last seek that waits for a queue rendered again. Guarded by
+    /// `playerContext.entriesLock`.
+    private var deferredSeek: Double?
+    /// Renderer output only: counts new items and stops, after which a queue being rendered again
+    /// leaves the buffers and the entry read alone. Guarded by `playerContext.entriesLock`.
+    private var restarts = 0
+    /// Whether the last restart kept the queue (`stop(clearQueue: false)`, `playNextInQueue`): the
+    /// entries of a queue being rendered again go back into it then. Guarded by `playerContext.entriesLock`.
+    private var lastRestartKeptQueue = false
+
+    /// Call on `serializationQueue`, where a queue being rendered again starts
+    private func noteRestart(keepingQueue: Bool) {
+        playerContext.entriesLock.withLock {
+            restarts += 1
+            lastRestartKeptQueue = keepingQueue
+            // (a seek waiting for a queue rendered again was for the item before)
+            deferredSeek = nil
+        }
+    }
 
     /// Renderer output only: finish reports waiting to be heard. Guarded by `playerContext.entriesLock`.
     private var unheardFinishReports: [FinishReport] = []
@@ -229,7 +256,14 @@ open class AudioPlayer {
     /// heard (the player's `stopReason` may have changed by the time the report is delivered).
     private final class FinishReport {
         var stopReason: AudioPlayerStopReason?
-        init(stopReason: AudioPlayerStopReason?) { self.stopReason = stopReason }
+        /// The entry that finished
+        weak var entry: AudioEntry?
+        /// Not reported: the entry plays on (a blend rendered again)
+        var isCancelled = false
+        init(stopReason: AudioPlayerStopReason?, entry: AudioEntry?) {
+            self.stopReason = stopReason
+            self.entry = entry
+        }
     }
     /// An `AVAudioUnitTimePitch` that controls the playback rate of the audio engine
     private let rateNode = AVAudioUnitTimePitch()
@@ -316,6 +350,10 @@ open class AudioPlayer {
             self.sampleBufferOutput = sampleBufferOutput
             output = sampleBufferOutput
             playerRenderProcessor.reportsUnderruns = false
+            // far ahead of what is heard (AirPlay), the render can wait for the next entry of a blend
+            playerRenderProcessor.canWaitForBlend = { [weak sampleBufferOutput] in
+                (sampleBufferOutput?.unheardContentSeconds() ?? 0) > 2
+            }
         } else {
             if normalizedConfiguration.outputMode == .renderer {
                 Logger.error("the sample buffer output can't play \(outputAudioFormat): playing through the RemoteIO output",
@@ -323,6 +361,17 @@ open class AudioPlayer {
             }
             sampleBufferOutput = nil
             output = RemoteIOAudioOutput(renderProcessor: playerRenderProcessor, audioFormat: outputAudioFormat)
+        }
+
+        // Reading can wait at a hold while plenty is decoded and not heard yet (in the buffer, and with
+        // the renderer output rendered ahead): a stream needs time to catch up after it.
+        let holdMinimumLead = holdMinimumLead
+        let rendererContextForHold = rendererContext
+        let sampleRate = outputAudioFormat.sampleRate
+        fileStreamProcessor.mayHold = { [weak sampleBufferOutput] in
+            let buffered = rendererContextForHold.lock.withLock { rendererContextForHold.bufferContext.frameUsedCount }
+            let lead = Double(buffered) / sampleRate + (sampleBufferOutput?.unheardContentSeconds() ?? 0)
+            return lead > holdMinimumLead.value
         }
 
         frameFilterProcessor = FrameFilterProcessor(
@@ -364,7 +413,16 @@ open class AudioPlayer {
     /// - parameter url: A `URL` specifying the audio context to be played.
     /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
     public func play(url: URL, headers: [String: String]) {
-        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
+        play(url: url, headers: headers, options: .default)
+    }
+
+    /// Starts the audio playback for the given URL
+    ///
+    /// - parameter url: A `URL` specifying the audio context to be played.
+    /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
+    /// - parameter options: Where the entry starts and ends, and its gain.
+    public func play(url: URL, headers: [String: String], options: AudioEntryOptions) {
+        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers, options: options)
         play(audioEntry: audioEntry)
     }
     
@@ -394,6 +452,7 @@ open class AudioPlayer {
 
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
+            noteRestart(keepingQueue: false)
             clearQueue()
             // Reset loop tracking when starting new playback
             loopTracking.write { $0 = LoopTracking() }
@@ -416,6 +475,7 @@ open class AudioPlayer {
     public func playNextInQueue() {
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
+            noteRestart(keepingQueue: true)
             enqueueGeneration += 1
             if entriesQueue.count(for: .upcoming) > 0 {
                 playerContext.setInternalState(to: .pendingNext)
@@ -462,22 +522,42 @@ open class AudioPlayer {
     }
 
     public func removeFromQueue(url: URL) {
-        serializationQueue.sync {
+        var reopened: (previous: AudioEntry, next: AudioEntry?)?
+        var stopsPlaying = false
+        let removed: AudioEntry? = serializationQueue.sync {
             if let item = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == url.absoluteString }) {
+                let previous = entryBefore(item)
+                let next = entryAfter(item)
                 entriesQueue.remove(item: item, type: .upcoming)
+                reopened = previous.map { ($0, next) }
 
-                if playerContext.audioPlayingEntry?.id.id == item.id.id {
-                    stop(clearQueue: false)
-                }
+                // (stopped below: `stop` runs on this queue itself)
+                stopsPlaying = playerContext.audioPlayingEntry?.id.id == item.id.id
+                return item
             } else if let index = renderedAheadIndex(of: url) {
+                let entry = playerContext.entriesLock.withLock { itemsRenderedAhead()[index].entry }
                 // already rendered ahead: render again without it
                 rerenderQueue(fromRenderedAhead: index) { entries in
                     entries.filter { $0.id.id != url.absoluteString }
                 }
+                return entry
+            }
+            return nil
+        }
+        if stopsPlaying {
+            stop(clearQueue: false)
+        }
+        if let reopened {
+            if let next = reopened.next {
+                decideEnd(of: reopened.previous, next: next)
+            } else {
+                // nothing follows it now: its end is open again
+                fileStreamProcessor.window.rearmHold(of: reopened.previous, sampleRate: outputAudioFormat.sampleRate)
             }
         }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
+            if let removed { self?.takeBackCrossfadeEnd(of: removed) }
             self?.processSource()
         }
     }
@@ -487,8 +567,35 @@ open class AudioPlayer {
     /// - Parameter url: A `URL` specifying the audio content to be played.
     /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
     public func queue(url: URL, headers: [String: String], after afterUrl: URL? = nil) {
-        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
+        queue(url: url, headers: headers, options: .default, after: afterUrl)
+    }
+
+    /// Queues the specified URL
+    ///
+    /// - Parameter url: A `URL` specifying the audio content to be played.
+    /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
+    /// - parameter options: Where the entry starts and ends, and its gain.
+    public func queue(url: URL, headers: [String: String], options: AudioEntryOptions, after afterUrl: URL? = nil) {
+        let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers, options: options)
         queue(audioEntry: audioEntry, after: afterUrl)
+    }
+
+    /// Changes the gain of the entries for `url`: playing, read or queued, all of them (the same URL is
+    /// the same audio, e.g. a new replay gain setting). It applies to the audio rendered from now on;
+    /// the renderer output plays what it rendered ahead at the old gain, so it is no way to fade.
+    ///
+    /// - parameter gain: 0…1, see `AudioEntryOptions.gain`.
+    public func setGain(_ gain: Float, for url: URL) {
+        let id = url.absoluteString
+        let entries = serializationQueue.sync {
+            // (entries rendered ahead before the playing one are rendered already)
+            playerContext.entriesLock.withLock {
+                [playerContext.audioPlayingEntry, playerContext.audioReadingEntry].compactMap { $0 }
+            } + entriesQueue.items(type: .upcoming) + entriesQueue.items(type: .buffering)
+        }
+        for entry in entries where entry.id.id == id {
+            entry.gain = gain
+        }
     }
 
     /// Queues the specified URLs
@@ -496,14 +603,20 @@ open class AudioPlayer {
     /// - Parameter url: A array of `URL`s specifying the audio content to be played.
     /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
     public func queue(urls: [URL], headers: [String: String]) {
-        serializationQueue.sync {
+        let decided: (previous: AudioEntry, next: AudioEntry)? = serializationQueue.sync {
             enqueueGeneration += 1
+            var first: AudioEntry?
             for url in urls {
                 let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
                 audioEntry.delegate = self
                 entriesQueue.enqueue(item: audioEntry, type: .upcoming)
+                first = first ?? audioEntry
             }
+            // (found where it is queued: not read yet)
+            guard let first, let previous = entryBefore(first) else { return nil }
+            return (previous, first)
         }
+        if let decided { decideEnd(of: decided.previous, next: decided.next) }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
             self?.processSource()
@@ -511,7 +624,8 @@ open class AudioPlayer {
     }
 
     private func queue(audioEntry: AudioEntry, after afterUrl: URL? = nil) {
-        serializationQueue.sync {
+        // the pairs whose order changed, found where the entry is queued (not read yet)
+        let decided: [(previous: AudioEntry, next: AudioEntry)] = serializationQueue.sync {
             enqueueGeneration += 1
             audioEntry.delegate = self
             if let afterUrl = afterUrl {
@@ -519,12 +633,17 @@ open class AudioPlayer {
                     entriesQueue.insert(item: audioEntry, type: .upcoming, after: afterUrlEntry)
                 } else if let index = renderedAheadIndex(of: afterUrl), index + 1 < renderedAheadCount() {
                     // after an item rendered ahead: render the following items again, after the new one
+                    // (its ends are decided when they are queued again)
                     rerenderQueue(fromRenderedAhead: index + 1) { entries in [audioEntry] + entries }
+                    return []
                 }
             } else {
                 entriesQueue.enqueue(item: audioEntry, type: .upcoming)
             }
+            return [entryBefore(audioEntry).map { ($0, audioEntry) },
+                    entryAfter(audioEntry).map { (audioEntry, $0) }].compactMap { $0 }
         }
+        decided.forEach { decideEnd(of: $0.previous, next: $0.next) }
         checkRenderWaitingAndNotifyIfNeeded()
         sourceQueue.async { [weak self] in
             self?.processSource()
@@ -538,6 +657,7 @@ open class AudioPlayer {
         // Capture what is being stopped now: the teardown below runs later on `sourceQueue`, and a
         // `play` or `queue` call made in the meantime must not be undone by it.
         let stoppedEntries = serializationQueue.sync { () -> (reading: AudioEntry?, playing: AudioEntry?) in
+            noteRestart(keepingQueue: !clearQueue)
             stopEngine(reason: .userAction)
             if clearQueue {
                 self.clearQueue()
@@ -613,7 +733,21 @@ open class AudioPlayer {
     /// - Parameter time: A `Double` value specifying the time of the requested seek in seconds
     public func seek(to time: Double) {
         if sampleBufferOutput != nil {
-            serializationQueue.sync { reclaimHeardEntryForSeek() }
+            // (a queue is rendered again on `serializationQueue` too: it starts before or after this)
+            let waits = serializationQueue.sync { () -> Bool in
+                let waits = playerContext.entriesLock.withLock { () -> Bool in
+                    guard rerendersInFlight > 0 else { return false }
+                    deferredSeek = time
+                    return true
+                }
+                if !waits { reclaimHeardEntryForSeek() }
+                return waits
+            }
+            if waits {
+                // the queue rendered again settles which entry is heard and what follows it
+                Logger.debug("seek waits for the queue rendered again", category: .generic)
+                return
+            }
         }
         guard let playingEntry = playerContext.audioPlayingEntry else {
             return
@@ -1036,7 +1170,155 @@ open class AudioPlayer {
             startPlayer(resetBuffers: true)
         } else {
             entriesQueue.enqueue(item: entry, type: .buffering)
+            planBlend(into: entry)
         }
+    }
+
+    /// `entry` is read right after `lastEntryRead`: when it blends in from it and that one ended at
+    /// the blend's end, the render step blends them. Call on the source queue.
+    private func planBlend(into entry: AudioEntry) {
+        let replaying = lastEntryRead.flatMap { previous in
+            rendererContext.lock.withLock { rendererContext.pendingBlends.first { $0.from === previous && $0.replaysTail } }
+        }
+        var planned = false
+        defer {
+            if !planned, let replaying, let tail = replaying.tail, replaying.to == nil {
+                // `entry` can't blend in from the kept tail (gapless, or another end or length than the
+                // blend that was rendered): the tail fades out at once, `entry` follows it
+                Logger.debug("the next entry doesn't fit the kept blend: fading out alone", category: .generic)
+                addPendingBlend(PendingBlend(replaying: replaying, tail: tail, to: nil,
+                                             fadeInFrames: replaying.frames, waitsForNext: false))
+            }
+        }
+        guard let crossfade = entry.options.crossfade, crossfade.duration > 0,
+              let previous = lastEntryRead, previous !== entry, previous.endedAtEndTime,
+              let end = previous.options.endTime, abs(end - crossfade.previousEnd) < 0.001
+        else { return }
+        let rate = outputAudioFormat.sampleRate
+        let frames = EntryWindow.frames(crossfade.duration, rate)
+        // both ends in the buffer at once, with a second to spare
+        let total = Int(rendererContext.bufferContext.totalFrameCount)
+        guard frames > 0, 2 * frames + Int(rate) <= total else {
+            Logger.debug("the blend doesn't fit the buffer: playing gapless", category: .generic)
+            return
+        }
+        let fadeIn = EntryWindow.frames(crossfade.fadeIn, rate)
+        let blend: PendingBlend
+        if let replaying, let tail = replaying.tail {
+            // the entry before is rendered again from its kept tail: blend that into `entry`
+            guard replaying.frames == frames else { return }
+            blend = PendingBlend(replaying: replaying, tail: tail, to: entry, fadeInFrames: fadeIn)
+        } else {
+            // the renderer output keeps the tail, to render the blend again after a queue change
+            blend = PendingBlend(from: previous, to: entry, frames: frames, fadeInFrames: fadeIn,
+                                 tailChannels: sampleBufferOutput != nil ? Int(outputAudioFormat.channelCount) : nil)
+        }
+        planned = true
+        keepTail(of: blend)
+        addPendingBlend(blend)
+    }
+
+    /// Keeps `blend`, to render it again after a queue change, and lets go of old ones no render can
+    /// use any more, so a tail is freed here, never on the render thread. Call on the source queue.
+    private func keepTail(of blend: PendingBlend) {
+        guard blend.tail != nil else { return }
+        let playing = playerContext.entriesLock.withLock { playerContext.audioPlayingEntry }
+        // (released after the lock: the last reference may go with it)
+        var released: [PendingBlend] = []
+        rendererContext.lock.withLock {
+            rendererContext.keptBlends.append(blend)
+            while rendererContext.keptBlends.count > 4,
+                  let index = rendererContext.keptBlends.firstIndex(where: { kept in
+                      // not waiting, not rendering (its `to` plays on after it), nor heard ahead
+                      !rendererContext.pendingBlends.contains { $0 === kept }
+                          && kept.to !== playing && kept.from !== playing
+                  })
+            {
+                released.append(rendererContext.keptBlends.remove(at: index))
+            }
+        }
+        released.removeAll()
+    }
+
+    /// Adds `blend`, replacing one from the same entry
+    private func addPendingBlend(_ blend: PendingBlend) {
+        rendererContext.lock.withLock {
+            // the entry before renders from its kept tail: a blend from the buffer can't replace that
+            if !blend.replaysTail, rendererContext.pendingBlends.contains(where: { $0.from === blend.from && $0.replaysTail }) {
+                return
+            }
+            rendererContext.pendingBlends.removeAll { $0.from === blend.from }
+            rendererContext.pendingBlends.append(blend)
+        }
+    }
+
+    /// `entry` left the queue: the entry its crossfade cut gets its end back, or, read to that end
+    /// already, fades out alone there instead of stopping hard. Call on the source queue.
+    private func takeBackCrossfadeEnd(of entry: AudioEntry) {
+        guard let crossfade = entry.options.crossfade else { return }
+        rendererContext.lock.withLock { rendererContext.pendingBlends.removeAll { $0.to === entry } }
+        let candidates = playerContext.entriesLock.withLock {
+            [playerContext.audioPlayingEntry, playerContext.audioReadingEntry]
+        } + [lastEntryRead] + serializationQueue.sync {
+            entriesQueue.items(type: .upcoming) + entriesQueue.items(type: .buffering)
+        }
+        guard let cut = candidates.compactMap({ $0 }).first(where: { $0.endTimeSetBy === entry }) else { return }
+        if cut.endedAtEndTime {
+            // read to the end already: fade out there
+            let frames = min(EntryWindow.frames(crossfade.duration, outputAudioFormat.sampleRate),
+                             Int(rendererContext.bufferContext.totalFrameCount) / 2)
+            if frames > 0 {
+                addPendingBlend(PendingBlend(from: cut, to: nil, frames: frames, fadeInFrames: frames))
+            }
+        } else {
+            fileStreamProcessor.setEntryEnd(cut.queuedOptions.endTime, for: cut) { cut.restoreEndTime() }
+        }
+    }
+
+    /// The entry read right before `entry`: the one before it in the queue, or, first in it, the
+    /// entry being read. Call on `serializationQueue`.
+    private func entryBefore(_ entry: AudioEntry) -> AudioEntry? {
+        let upcoming = entriesQueue.items(type: .upcoming)
+        guard let index = upcoming.firstIndex(where: { $0 === entry }) else { return nil }
+        let previous = index > 0
+            ? upcoming[index - 1]
+            : playerContext.entriesLock.withLock { playerContext.audioReadingEntry }
+        return previous === entry ? nil : previous
+    }
+
+    /// The entry right after `entry` in the queue. Call on `serializationQueue`.
+    private func entryAfter(_ entry: AudioEntry) -> AudioEntry? {
+        let upcoming = entriesQueue.items(type: .upcoming)
+        guard let index = upcoming.firstIndex(where: { $0 === entry }), index + 1 < upcoming.count else { return nil }
+        return upcoming[index + 1]
+    }
+
+    /// `entry` was queued: the end of the entry before it is decided.
+    private func decideEndOfEntry(before entry: AudioEntry) {
+        if let previous = serializationQueue.sync(execute: { entryBefore(entry) }) {
+            decideEnd(of: previous, next: entry)
+        }
+    }
+
+    /// `next` follows `previous` now: `previous` no longer waits at its hold, and gets the end
+    /// `next`'s crossfade asks for (unless read past it), or its own end back from a crossfade of
+    /// an entry that no longer follows it. Any thread: the decoder may wait at the hold on the
+    /// source queue.
+    private func decideEnd(of previous: AudioEntry, next: AudioEntry) {
+        if let crossfade = next.options.crossfade {
+            let moved = fileStreamProcessor.setEntryEnd(crossfade.previousEnd, for: previous) {
+                previous.setEndTime(crossfade.previousEnd, by: next)
+            }
+            if !moved {
+                Logger.debug("the entry before a blend was read past its end: playing gapless", category: .generic)
+            }
+        } else if previous.endTimeSetBy != nil {
+            fileStreamProcessor.setEntryEnd(previous.queuedOptions.endTime, for: previous) {
+                previous.restoreEndTime()
+            }
+        }
+        fileStreamProcessor.window.releaseHold(of: previous)
+        checkRenderWaitingAndNotifyIfNeeded()
     }
 
     /// - parameter stopReason: The reason reported to the delegate for `entry`. When `nil`, the player's
@@ -1054,8 +1336,9 @@ open class AudioPlayer {
 
         if let nextEntry = nextEntry {
             if !isPlayingSameItemProbablySeek {
+                let startTime = nextEntry.options.startTime
                 nextEntry.lock.withLock {
-                    nextEntry.seekTime = 0
+                    nextEntry.seekTime = startTime
                 }
                 nextEntry.seekRequest.lock.withLock {
                     nextEntry.seekRequest.requested = false
@@ -1067,7 +1350,7 @@ open class AudioPlayer {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, options: entry.queuedOptions) }
                 }
             }
             
@@ -1081,10 +1364,11 @@ open class AudioPlayer {
                 let entryId = entry.id
                 let progress = entry.progress
                 let duration = entry.duration()
-                let report = makeFinishReport(stopReason: stopReason)
+                let report = makeFinishReport(stopReason: stopReason, entry: entry)
                 notifyWhenHeard(at: position) { [weak self] in
                     guard let self else { return }
                     self.forgetFinishReport(report)
+                    guard !report.isCancelled else { return }
                     self.delegate?.audioPlayerDidFinishPlaying(
                         player: self,
                         entryId: entryId,
@@ -1100,7 +1384,7 @@ open class AudioPlayer {
                 
                 // For .all mode, track the STARTING entry to preserve queue order
                 if case .all = loopMode, let url = URL(string: nextEntry.id.id) {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, options: nextEntry.queuedOptions) }
                 }
 
                 notifyWhenHeard(at: position, startsAtPosition: true) { [weak self] in
@@ -1114,7 +1398,7 @@ open class AudioPlayer {
                 if case .all = loopMode {
                     // Skip tracking for .all mode - it's handled in handleLoopingIfNeeded to preserve order
                 } else {
-                    loopTracking.write { $0.record(url) }
+                    loopTracking.write { $0.record(url, options: entry.queuedOptions) }
                 }
             }
             
@@ -1126,13 +1410,14 @@ open class AudioPlayer {
                 let entryId = entry.id
                 let progress = entry.progress
                 let duration = entry.duration()
-                let report = makeFinishReport(stopReason: stopReason)
+                let report = makeFinishReport(stopReason: stopReason, entry: entry)
 
                 sourceQueue.async { [weak self] in
                     guard let self else { return }
                     self.processSource()
                     self.notifyWhenHeard(at: position) {
                         self.forgetFinishReport(report)
+                        guard !report.isCancelled else { return }
                         self.delegate?.audioPlayerDidFinishPlaying(
                             player: self,
                             entryId: entryId,
@@ -1182,8 +1467,8 @@ open class AudioPlayer {
     }
 
     /// A finish report. With the renderer output its stop reason stays open until the end is heard or dropped.
-    private func makeFinishReport(stopReason: AudioPlayerStopReason?) -> FinishReport {
-        let report = FinishReport(stopReason: stopReason)
+    private func makeFinishReport(stopReason: AudioPlayerStopReason?, entry: AudioEntry?) -> FinishReport {
+        let report = FinishReport(stopReason: stopReason, entry: entry)
         if sampleBufferOutput != nil, stopReason == nil {
             playerContext.entriesLock.withLock { unheardFinishReports.append(report) }
         }
@@ -1285,21 +1570,88 @@ open class AudioPlayer {
     /// (e.g. one removed or inserted). The item heard plays on. Call on `serializationQueue`.
     private func rerenderQueue(fromRenderedAhead index: Int, reorder: @escaping ([AudioEntry]) -> [AudioEntry]) {
         guard let sampleBufferOutput else { return }
-        let plan = playerContext.entriesLock.withLock { () -> (start: Int64, entries: [AudioEntry])? in
+        let kept = rendererContext.lock.withLock { rendererContext.keptBlends.filter { $0.tail?.isFilled == true } }
+        let plan = playerContext.entriesLock.withLock { () -> (start: Int64, entries: [AudioEntry], replay: PendingBlend?, restarts: Int)? in
             let ahead = itemsRenderedAhead()
             guard ahead.indices.contains(index) else { return nil }
-            // the item before ends at `start`; the queue continues from there
-            heardTransitions = Array(heardTransitions.prefix(index + 1))
-            playerContext.audioPlayingEntry = nil
-            isFinishingQueue = true
+            // the item before ends at `start`, the start of a blend into the item there: that one is
+            // rendered again from the tail it kept
+            let replay = kept.last { blend in
+                blend.to === ahead[index].entry && heardTransitions[index].previous === blend.from
+            }
             finishQueueToken += 1
-            return (ahead[index].start, reorder(ahead[index...].map(\.entry)))
+            if let replay {
+                // it plays on until its tail is rendered again; its end is not reported yet
+                heardTransitions = Array(heardTransitions.prefix(index))
+                playerContext.audioPlayingEntry = replay.from
+                isFinishingQueue = false
+                rendererContext.rerendering.write { $0 = true }
+            } else {
+                heardTransitions = Array(heardTransitions.prefix(index + 1))
+                playerContext.audioPlayingEntry = nil
+                isFinishingQueue = true
+            }
+            rerendersInFlight += 1
+            return (ahead[index].start, reorder(ahead[index...].map(\.entry)), replay, restarts)
         }
         guard let plan else { return }
         Logger.debug("rendering the queue again from \(plan.start)", category: .generic)
-        sampleBufferOutput.truncate(from: plan.start) { [weak self] truncated in
+        // (a decoder waiting for room stops: it is dropped)
+        checkRenderWaitingAndNotifyIfNeeded()
+        sampleBufferOutput.truncate(from: plan.start) { [weak self] result in
+            if result == .truncated, let self, let replay = plan.replay {
+                // (on the output queue, before the end at the blend's start can be heard: it is not
+                // reported, the entry plays on)
+                self.playerContext.entriesLock.withLock {
+                    for report in self.unheardFinishReports where report.entry === replay.from {
+                        report.isCancelled = true
+                    }
+                }
+            }
             self?.sourceQueue.async {
                 guard let self else { return }
+                defer { self.endRerender() }
+                let restart = self.playerContext.entriesLock.withLock { () -> (happened: Bool, keptQueue: Bool) in
+                    (self.restarts != plan.restarts, self.lastRestartKeptQueue)
+                }
+                guard result != .flushed, !restart.happened else {
+                    // a new item or a stop came meanwhile (the reading entry and the buffers are its
+                    // own): the items rendered after the one taken out go back into a kept queue, else
+                    // they are not played
+                    self.rendererContext.rerendering.write { $0 = false }
+                    if restart.happened, restart.keptQueue {
+                        plan.entries.forEach { entry in
+                            entry.audioStreamState.processedDataFormat = false
+                            entry.reset()
+                        }
+                        self.entriesQueue.skip(items: plan.entries.reversed(), type: .upcoming)
+                        plan.entries.forEach { self.decideEndOfEntry(before: $0) }
+                    } else if !plan.entries.isEmpty {
+                        let ids = plan.entries.map(\.id)
+                        asyncOnMain { [weak self] in
+                            guard let self else { return }
+                            self.delegate?.audioPlayerDidCancel(player: self, queuedItems: ids)
+                        }
+                    }
+                    self.processSource()
+                    return
+                }
+                let truncated = result == .truncated
+                if let replay = plan.replay {
+                    if truncated {
+                        self.rendererContext.resetBuffers()
+                        replay.from.lock.withLock {
+                            replay.from.framesState.played = replay.from.framesState.lastFrameQueued - replay.frames
+                        }
+                        self.lastEntryRead = replay.from
+                        if let tail = replay.tail {
+                            self.addPendingBlend(PendingBlend(replaying: replay, tail: tail, to: nil, fadeInFrames: replay.frames))
+                        }
+                    } else {
+                        // heard already: as below, the first item starts over
+                        self.playerContext.entriesLock.withLock { self.playerContext.audioPlayingEntry = nil }
+                    }
+                }
                 if !truncated {
                     // already heard: start the first item over
                     self.playerContext.entriesLock.withLock {
@@ -1320,9 +1672,30 @@ open class AudioPlayer {
                     entry.reset()
                 }
                 self.entriesQueue.skip(items: requeued.reversed(), type: .upcoming)
+                // read again: the ends their crossfades ask for apply again
+                requeued.forEach { self.decideEndOfEntry(before: $0) }
+                self.rendererContext.rerendering.write { $0 = false }
+                let playing = self.playerContext.entriesLock.withLock { self.playerContext.audioPlayingEntry }
+                if requeued.isEmpty, playing == nil, self.playerContext.internalState != .stopped {
+                    // nothing follows: the end of the queue is heard at `start`
+                    self.playerContext.entriesLock.withLock { self.isFinishingQueue = false }
+                    self.finishQueue()
+                }
                 self.processSource()
             }
         }
+    }
+
+    /// A queue rendered again is done: a seek that waited for it seeks now. Call on `sourceQueue`.
+    private func endRerender() {
+        let time = playerContext.entriesLock.withLock { () -> Double? in
+            rerendersInFlight -= 1
+            guard rerendersInFlight == 0 else { return nil }
+            defer { deferredSeek = nil }
+            return deferredSeek
+        }
+        guard let time, playerContext.internalState != .stopped else { return }
+        seek(to: time)
     }
 
     /// Renderer output only: the item heard may have finished rendering. To seek in it, make it the
@@ -1387,7 +1760,7 @@ open class AudioPlayer {
         // For .all mode, track the last entry before checking if we should loop
         // This ensures the complete queue is captured for re-queueing
         if case .all = loopMode, let url = URL(string: entry.id.id) {
-            loopTracking.write { $0.record(url) }
+            loopTracking.write { $0.record(url, options: entry.queuedOptions) }
         }
         
         switch loopMode {
@@ -1410,7 +1783,10 @@ open class AudioPlayer {
             loopTracking.write { $0.iteration += 1 }
             
             // Re-create the entry and enqueue for playback
-            let newEntry = entryProvider.provideAudioEntry(url: url, headers: [:])
+            var options = entry.queuedOptions
+            options.crossfade = nil
+            options.holdTime = nil
+            let newEntry = entryProvider.provideAudioEntry(url: url, headers: [:], options: options)
             newEntry.delegate = self
             entriesQueue.enqueue(item: newEntry, type: .upcoming)
             
@@ -1436,7 +1812,8 @@ open class AudioPlayer {
                 
                 // Re-create all played entries and enqueue as upcoming
                 for entryInfo in entriesToRequeue {
-                    let newEntry = entryProvider.provideAudioEntry(url: entryInfo.url, headers: entryInfo.headers)
+                    let newEntry = entryProvider.provideAudioEntry(url: entryInfo.url, headers: entryInfo.headers,
+                                                                   options: entryInfo.options)
                     newEntry.delegate = self
                     entriesQueue.enqueue(item: newEntry, type: .upcoming)
                 }
@@ -1472,6 +1849,9 @@ extension AudioPlayer: AudioStreamSourceDelegate {
 
             if playerContext.audioReadingEntry == nil {
                 source.close()
+            } else if fileStreamProcessor.reachedEntryEnd {
+                // the end its options ask for: end it as if its stream ended
+                finishReading(source: source, atEntryEnd: true)
             }
         }
     }
@@ -1482,6 +1862,11 @@ extension AudioPlayer: AudioStreamSourceDelegate {
     }
 
     public func endOfFileOccurred(source: CoreAudioStreamSource) {
+        finishReading(source: source, atEntryEnd: false)
+    }
+
+    /// The reading entry's stream ended, or (`atEntryEnd`) the entry reached the end its options ask for.
+    private func finishReading(source: CoreAudioStreamSource, atEntryEnd: Bool) {
         let hasSameSource = playerContext.audioReadingEntry?.has(same: source) ?? false
         guard playerContext.audioReadingEntry == nil || hasSameSource else {
             source.delegate = nil
@@ -1501,9 +1886,16 @@ extension AudioPlayer: AudioStreamSourceDelegate {
             return
         }
 
-        // Deliver the last packets (FLAC finds packet boundaries by sync words, so the final one waits
-        // for the flush) and the frames the converter still holds, before the last frame is marked
-        fileStreamProcessor.finishStream()
+        readingEntry.endedAtEndTime = atEntryEnd
+        lastEntryRead = readingEntry
+        if atEntryEnd {
+            // the rest of the stream is not read
+            fileStreamProcessor.finishStreamAtEntryEnd()
+        } else {
+            // Deliver the last packets (FLAC finds packet boundaries by sync words, so the final one waits
+            // for the flush) and the frames the converter still holds, before the last frame is marked
+            fileStreamProcessor.finishStream()
+        }
 
         readingEntry.lock.lock()
         readingEntry.framesState.lastFrameQueued = readingEntry.framesState.queued

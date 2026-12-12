@@ -21,6 +21,78 @@ class AudioEntry {
 
     let id: AudioEntryId
 
+    /// Unique per entry made in this process, unlike its address, which a later entry may reuse
+    let serial: UInt64 = AudioEntry.makeSerial()
+
+    private static let nextSerial = Atomic<UInt64>(0)
+
+    private static func makeSerial() -> UInt64 {
+        var serial: UInt64 = 0
+        nextSerial.write {
+            $0 += 1
+            serial = $0
+        }
+        return serial
+    }
+
+    /// Where the entry starts and ends; see `AudioEntryOptions`. Its end time can change until the
+    /// entry is read past it (a crossfade of the entry after it).
+    var options: AudioEntryOptions {
+        lock.withLock { _options }
+    }
+
+    private var _options: AudioEntryOptions
+
+    /// The options the entry was made with, before a crossfade moved its end (a loop's next pass uses them)
+    let queuedOptions: AudioEntryOptions
+
+    /// The entry whose crossfade set the end time (under `lock`)
+    private weak var _endTimeSetBy: AudioEntry?
+
+    var endTimeSetBy: AudioEntry? {
+        lock.withLock { _endTimeSetBy }
+    }
+
+    /// Sets the end time for the crossfade of `entry`
+    func setEndTime(_ endTime: TimeInterval, by entry: AudioEntry? = nil) {
+        lock.withLock {
+            _options.endTime = max(_options.startTime, endTime)
+            _endTimeSetBy = entry
+        }
+    }
+
+    /// Puts back the end time the entry was made with
+    func restoreEndTime() {
+        lock.withLock {
+            _options.endTime = queuedOptions.endTime
+            _endTimeSetBy = nil
+        }
+    }
+
+    /// Whether reading stopped at the end time of `options`, not at the end of the stream. Set and
+    /// read on the player's source queue.
+    var endedAtEndTime = false
+
+    /// Whether the end was decided: reading no longer waits at `options.holdTime` (also when read again)
+    var isHoldReleased: Bool {
+        get { lock.withLock { _isHoldReleased } }
+        set { lock.withLock { _isHoldReleased = newValue } }
+    }
+
+    private var _isHoldReleased = false
+
+    /// The gain applied to the entry's samples, read by the render step (under `lock`)
+    var gain: Float {
+        get { lock.withLock { _gain } }
+        // (not a number counts as 1, as in `AudioEntryOptions`)
+        set { lock.withLock { _gain = newValue.isNaN ? 1 : min(1, max(0, newValue)) } }
+    }
+
+    private var _gain: Float
+
+    /// `gain` for a caller that holds `lock`
+    var gainLocked: Float { _gain }
+
     /// The sample rate from the `audioStreamFormat`
     var sampleRate: Float
 
@@ -67,12 +139,17 @@ class AudioEntry {
     private let source: CoreAudioStreamSource
     private let outputAudioFormat: AVAudioFormat
 
-    init(source: CoreAudioStreamSource, entryId: AudioEntryId, outputAudioFormat: AVAudioFormat) {
+    init(source: CoreAudioStreamSource, entryId: AudioEntryId, outputAudioFormat: AVAudioFormat,
+         options: AudioEntryOptions = .default)
+    {
         self.source = source
         self.outputAudioFormat = outputAudioFormat
         id = entryId
+        _options = options
+        queuedOptions = options
+        _gain = options.gain
 
-        seekTime = 0.0
+        seekTime = options.startTime
         seekRequest = SeekRequest()
         processedPacketsState = ProcessedPacketsState()
         framesState = EntryFramesState()
