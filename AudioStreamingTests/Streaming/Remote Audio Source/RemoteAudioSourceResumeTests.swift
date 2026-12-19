@@ -316,6 +316,9 @@ final class RemoteAudioSourceResumeTests: XCTestCase {
                                        dataGapTimeout: dataGapTimeout)
         let delegate = CollectingSourceDelegate()
         delegate.finished = expectation(description: "end of file")
+        delegate.onData = { [server] receivedCount in
+            if let server, let cut = server.cutFirstStreamAfter, receivedCount >= cut { server.cutHeldConnections() }
+        }
         source.delegate = delegate
         inspect(source, .beforeOpen)
         queue.async { source.seek(at: 0) }
@@ -346,11 +349,17 @@ private final class CollectingSourceDelegate: AudioStreamSourceDelegate {
     var finished: XCTestExpectation?
     var failed: XCTestExpectation?
     var expectsErrors = false
+    /// Called with the number of bytes received so far
+    var onData: ((Int) -> Void)?
 
     var data: Data { lock.withLock { _data } }
 
     func dataAvailable(source _: CoreAudioStreamSource, data: Data) {
-        lock.withLock { _data.append(data) }
+        let count = lock.withLock { () -> Int in
+            _data.append(data)
+            return _data.count
+        }
+        onData?(count)
     }
 
     func errorOccurred(source _: CoreAudioStreamSource, error: Error) {
@@ -378,6 +387,8 @@ private final class NoRangeHTTPServer {
     var streamRequestCount: Int { queue.sync { streamRequests } }
     /// The status line of every answer
     var status = "200 OK"
+    /// The first audio stream sends this many bytes; the test then cuts it with `cutHeldConnections()`
+    /// once they arrived (cutting it right after sending can drop bytes the client hasn't read)
     var cutFirstStreamAfter: Int?
     /// The first audio stream sends this many bytes, then nothing more, without closing
     var stallFirstStreamAfter: Int?
@@ -411,6 +422,13 @@ private final class NoRangeHTTPServer {
         listener.start(queue: queue)
         _ = ready.wait(timeout: .now() + 5)
         port = listener.port?.rawValue ?? 0
+    }
+
+    func cutHeldConnections() {
+        queue.async {
+            self.heldConnections.forEach { $0.cancel() }
+            self.heldConnections = []
+        }
     }
 
     func stop() {
@@ -447,11 +465,8 @@ private final class NoRangeHTTPServer {
                 + "Content-Length: \(body.count)\r\n"
                 + "Cache-Control: no-cache\r\n"
                 + "Connection: close\r\n\r\n"
-            if !isRangeRequest, self.streamRequests == 1, let cut = self.cutFirstStreamAfter {
-                body = body.prefix(cut)
-            }
-            let stalls = !isRangeRequest && self.streamRequests == 1 && self.stallFirstStreamAfter != nil
-            if stalls, let stall = self.stallFirstStreamAfter {
+            let stalls = !isRangeRequest && self.streamRequests == 1 && (self.cutFirstStreamAfter ?? self.stallFirstStreamAfter) != nil
+            if stalls, let stall = self.cutFirstStreamAfter ?? self.stallFirstStreamAfter {
                 body = body.prefix(stall)
                 self.heldConnections.append(connection)
             }
@@ -462,7 +477,7 @@ private final class NoRangeHTTPServer {
                 connection.send(content: Data(header.utf8) + firstPart, completion: .contentProcessed { _ in
                     if !rest.isEmpty {
                         queue.asyncAfter(deadline: .now() + 0.3) {
-                            connection.send(content: rest, completion: .contentProcessed { _ in connection.cancel() })
+                            connection.send(content: rest, completion: .contentProcessed { _ in if !stalls { connection.cancel() } })
                         }
                     } else if !stalls {
                         connection.cancel()
