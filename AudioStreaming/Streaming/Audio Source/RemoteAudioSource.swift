@@ -105,8 +105,16 @@ public class RemoteAudioSource: AudioStreamSource {
 
     /// Length of the stream start kept to check that a reopened stream delivers the same content
     static let streamHeadLength = 4096
-    /// The first bytes of the stream, to verify a resume without range support
+    /// Length of the last data read kept for the same check: a file with a large tag at its start
+    /// (cover art) can have the same head and different audio after it
+    static let streamTailLength = 16 * 1024
+    // The state of a skip without range support is only used on `underlyingQueue`.
+    /// The first bytes of the stream, to verify a resume or seek without range support
     private var streamHead = Data()
+    /// The last bytes read, up to `streamTailEnd`, to verify a resume or seek without range support
+    private var streamTail = Data()
+    /// The offset in the stream where `streamTail` ends
+    private var streamTailEnd = 0
     /// Progress of dropping the already read bytes after reopening a stream without range support
     private var resumeSkip: ResumeSkip?
 
@@ -616,7 +624,7 @@ public class RemoteAudioSource: AudioStreamSource {
             guard let unreadData = self.dropAlreadyReadBytes(of: audioData) else { return }
             // Data for the player again (the skip is done, or the content differed)
             self.receiveStateLock.withLock { self.isSkippingReadBytes = false }
-            self.recordStreamHead(unreadData)
+            self.recordStream(unreadData)
             let audioCount = self.processAudio(data: unreadData)
             self.relativePosition += audioCount
         }
@@ -627,35 +635,62 @@ public class RemoteAudioSource: AudioStreamSource {
     /// - Returns: The data to process, or `nil` if the whole chunk was dropped
     private func dropAlreadyReadBytes(of data: Data) -> Data? {
         guard var skip = resumeSkip else { return data }
-        let compareEnd = min(streamHead.count, skip.bytesToSkip)
-        if skip.received < compareEnd {
-            let count = min(compareEnd - skip.received, data.count)
-            let expected = streamHead.subdata(in: skip.received ..< skip.received + count)
-            if Data(data.prefix(count)) != expected {
-                if skip.isSeek {
-                    // The player waits for data at the target, which this stream cannot provide
-                    resumeSkip = nil
-                    close()
-                    delegate?.errorOccurred(source: self, error: RemoteAudioSourceError.cannotSeek)
-                    return nil
-                }
-                // Different content (e.g. a live stream): play the new stream from its start
-                resumeSkip = nil
-                relativePosition = 0
-                streamHead = Data()
-                return data
+        let unread = data.prefix(skip.bytesToSkip - skip.received)
+        guard Self.matches(unread, at: skip.received, known: streamHead, at: 0),
+              Self.matches(unread, at: skip.received, known: streamTail, at: streamTailEnd - streamTail.count)
+        else {
+            resumeSkip = nil
+            if skip.isSeek {
+                // The player waits for data at the target, which this stream cannot provide
+                close()
+                delegate?.errorOccurred(source: self, error: RemoteAudioSourceError.cannotSeek)
+                return nil
+            }
+            // Different content (e.g. a live stream): play the new stream from its start
+            streamHead = Data()
+            streamTail = Data()
+            streamTailEnd = 0
+            guard skip.received == 0 else {
+                // Its start was dropped already: request it again
+                reopen(at: 0, skipping: 0)
+                return nil
+            }
+            relativePosition = 0
+            return data
+        }
+        skip.received += unread.count
+        if skip.received < skip.bytesToSkip {
+            resumeSkip = skip
+        } else {
+            resumeSkip = nil
+            if streamTailEnd != skip.bytesToSkip {
+                // After a seek, the data before its target is the last known
+                streamTail = Data(unread.suffix(Self.streamTailLength))
+                streamTailEnd = skip.bytesToSkip
             }
         }
-        let dropCount = min(skip.bytesToSkip - skip.received, data.count)
-        skip.received += dropCount
-        resumeSkip = skip.received < skip.bytesToSkip ? skip : nil
-        return dropCount < data.count ? Data(data.dropFirst(dropCount)) : nil
+        return unread.count < data.count ? Data(data.dropFirst(unread.count)) : nil
     }
 
-    private func recordStreamHead(_ data: Data) {
-        guard resumeSkip == nil, seekOffset == 0, streamHead.count == relativePosition,
-              streamHead.count < Self.streamHeadLength else { return }
-        streamHead.append(data.prefix(Self.streamHeadLength - streamHead.count))
+    /// Whether two pieces of a stream, each given with its offset, agree where they overlap
+    private static func matches(_ data: Data, at dataOffset: Int, known: Data, at knownOffset: Int) -> Bool {
+        let start = max(dataOffset, knownOffset)
+        let end = min(dataOffset + data.count, knownOffset + known.count)
+        guard start < end else { return true }
+        return data.dropFirst(start - dataOffset).prefix(end - start)
+            .elementsEqual(known.dropFirst(start - knownOffset).prefix(end - start))
+    }
+
+    /// Keeps the first and the last bytes read, to verify a resume or seek without range support
+    private func recordStream(_ data: Data) {
+        guard resumeSkip == nil, seekOffset == 0 else { return }
+        if streamHead.count == relativePosition, streamHead.count < Self.streamHeadLength {
+            streamHead.append(data.prefix(Self.streamHeadLength - streamHead.count))
+        }
+        guard !supportsSeek else { return }
+        let before = streamTailEnd == relativePosition ? streamTail : Data()
+        streamTail = Data((before + data.suffix(Self.streamTailLength)).suffix(Self.streamTailLength))
+        streamTailEnd = relativePosition + data.count
     }
 
     private func handleFailedStreamEvent(error _: Error) {
@@ -766,7 +801,16 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private func retryOnError() {
         retrierTimeout.retry { [weak self] in
-            guard let self = self else { return }
+            self?.scheduleReopenAtCurrentPosition()
+        }
+    }
+
+    /// Reopens the stream on `underlyingQueue`, where the player reads and seeks it too, so the read
+    /// position doesn't change meanwhile. Does nothing if the source was closed or reopened by then.
+    private func scheduleReopenAtCurrentPosition() {
+        let generation = receiveStateLock.withLock { requestGeneration }
+        underlyingQueue.async { [weak self] in
+            guard let self, self.receiveStateLock.withLock(body: { self.requestGeneration }) == generation else { return }
             self.reopenAtCurrentPosition()
         }
     }
@@ -777,7 +821,10 @@ public class RemoteAudioSource: AudioStreamSource {
         if supportsSeek {
             reopen(at: position, skipping: 0)
         } else if canResumeBySkipping {
-            // Without range support the stream starts over: drop the bytes already read
+            // Without range support the stream starts over: drop the bytes already read.
+            // The trade-off: everything played so far is downloaded again, which far into a long file
+            // on a weak connection can take longer than the buffer lasts. The alternative is to feed
+            // the start of the file to the parser in the middle of playback.
             reopen(at: 0, skipping: position)
         } else {
             reopen(at: 0, skipping: 0)
