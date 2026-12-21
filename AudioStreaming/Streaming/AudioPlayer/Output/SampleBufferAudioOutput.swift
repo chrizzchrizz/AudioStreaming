@@ -73,7 +73,7 @@ final class SampleBufferAudioOutput: AudioOutput {
     private var requestedVolume: Float = 1
     private var requestedMute = false
     private var isShutDown = false
-    let route = AudioOutputRoute()
+    let route: AudioOutputRoute
     /// Enqueued renders not heard yet, for `unheardContentSeconds`
     private var contentSpans = [ContentSpan]()
     /// Audio frames enqueued since the last flush
@@ -142,9 +142,11 @@ final class SampleBufferAudioOutput: AudioOutput {
     }
 
     /// - parameter bufferFrameCount: The size of the player's decoded audio buffer
+    /// - parameter deviceLead: How far to render ahead of the route's latency on device outputs
     init?(format: AVAudioFormat,
           framesRequiredAfterStall: UInt32,
           bufferFrameCount: UInt32,
+          deviceLead: TimeInterval = 0.25,
           render: @escaping RenderFunction,
           renderableAudio: @escaping RenderableAudio)
     {
@@ -176,6 +178,7 @@ final class SampleBufferAudioOutput: AudioOutput {
         self.render = render
         self.renderableAudio = renderableAudio
         self.format = format
+        self.route = AudioOutputRoute(margin: deviceLead)
 
         updateLeadLimit()
         route.onChange = { [weak self] in
