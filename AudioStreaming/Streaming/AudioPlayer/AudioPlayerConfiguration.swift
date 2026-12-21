@@ -54,6 +54,9 @@ public struct AudioPlayerConfiguration: Equatable {
     let assumeEncoderDelay: Bool
     /// Where the audio plays, see `AudioPlayerOutputMode`
     let outputMode: AudioPlayerOutputMode
+    /// How far the renderer output renders ahead of the route's latency on device outputs (speaker,
+    /// headphones, Bluetooth, USB), in seconds. AirPlay and CarPlay have no limit.
+    let rendererDeviceLeadInSeconds: Double
 
     public static let `default` = AudioPlayerConfiguration(flushQueueOnSeek: false,
                                                            bufferSizeInSeconds: 10,
@@ -63,7 +66,8 @@ public struct AudioPlayerConfiguration: Equatable {
                                                            outputSampleRate: 44100,
                                                            enableLogs: false,
                                                            assumeEncoderDelay: false,
-                                                           outputMode: .remoteIO)
+                                                           outputMode: .remoteIO,
+                                                           rendererDeviceLeadInSeconds: 0.25)
     /// Initializes the configuration for the `AudioPlayer`
     ///
     /// Parameters are pre set for convenience
@@ -81,6 +85,10 @@ public struct AudioPlayerConfiguration: Equatable {
     ///   transcode on the fly (Navidrome, Subsonic and the like) or from continuous mixes split into files.
     ///   A stream from another encoder can lose a few milliseconds at its start.
     /// - parameter outputMode: Where the audio plays, see `AudioPlayerOutputMode`
+    /// - parameter rendererDeviceLeadInSeconds: With the `.renderer` output on a device output, how far it renders
+    ///   ahead of the route's latency. A short lead makes engine changes (EQ, gain) heard quickly; a longer one
+    ///   rides out a feed that runs late, as when iOS coalesces the app's timers while the device is locked
+    ///   (a lead of 0.25 s then crackles and drops out).
     ///
     public init(flushQueueOnSeek: Bool = true,
                 bufferSizeInSeconds: Double = 10,
@@ -90,7 +98,8 @@ public struct AudioPlayerConfiguration: Equatable {
                 outputSampleRate: Double = 44100,
                 enableLogs: Bool = true,
                 assumeEncoderDelay: Bool = false,
-                outputMode: AudioPlayerOutputMode = .remoteIO)
+                outputMode: AudioPlayerOutputMode = .remoteIO,
+                rendererDeviceLeadInSeconds: Double = 0.25)
     {
         self.flushQueueOnSeek = flushQueueOnSeek
         self.bufferSizeInSeconds = bufferSizeInSeconds
@@ -101,6 +110,7 @@ public struct AudioPlayerConfiguration: Equatable {
         self.enableLogs = enableLogs
         self.assumeEncoderDelay = assumeEncoderDelay
         self.outputMode = outputMode
+        self.rendererDeviceLeadInSeconds = rendererDeviceLeadInSeconds
         Logger.isEnabled = enableLogs
     }
 
@@ -129,6 +139,10 @@ public struct AudioPlayerConfiguration: Equatable {
             ? self.outputSampleRate
             : defaults.outputSampleRate
 
+        let rendererDeviceLeadInSeconds = self.rendererDeviceLeadInSeconds.isFinite && self.rendererDeviceLeadInSeconds >= 0
+            ? self.rendererDeviceLeadInSeconds
+            : defaults.rendererDeviceLeadInSeconds
+
         return AudioPlayerConfiguration(flushQueueOnSeek: flushQueueOnSeek,
                                         bufferSizeInSeconds: bufferSizeInSeconds,
                                         secondsRequiredToStartPlaying: secondsRequiredToStartPlaying,
@@ -137,6 +151,7 @@ public struct AudioPlayerConfiguration: Equatable {
                                         outputSampleRate: outputSampleRate,
                                         enableLogs: enableLogs,
                                         assumeEncoderDelay: assumeEncoderDelay,
-                                        outputMode: outputMode)
+                                        outputMode: outputMode,
+                                        rendererDeviceLeadInSeconds: rendererDeviceLeadInSeconds)
     }
 }

@@ -337,6 +337,7 @@ open class AudioPlayer {
                format: outputAudioFormat,
                framesRequiredAfterStall: UInt32(rendererContext.framesRequiredAfterRebuffering),
                bufferFrameCount: rendererContext.bufferContext.totalFrameCount,
+               deviceLead: normalizedConfiguration.rendererDeviceLeadInSeconds,
                render: { frameCount, ioData in
                    renderProcessor.renderOutput(inNumberFrames: frameCount, ioData: ioData)
                },
