@@ -120,6 +120,8 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private struct ResumeSkip {
         let bytesToSkip: Int
+        /// The `Content-Length` of the stream that was read; the reopened stream must report the same
+        let expectedLength: Int
         /// A seek, not a resume: the player waits for the data at `bytesToSkip`
         var isSeek = false
         var received = 0
@@ -257,9 +259,14 @@ public class RemoteAudioSource: AudioStreamSource {
             isSeek = true
         }
 
+        // A retry of a resume that is still pending keeps the length of the stream that was read:
+        // the failed attempt may already have parsed the new response's length
+        let expectedLength = resumeSkip?.expectedLength ?? length
         relativePosition = bytesToSkip
         seekOffset = offset
-        resumeSkip = bytesToSkip > 0 ? ResumeSkip(bytesToSkip: bytesToSkip, isSeek: isSeek) : nil
+        resumeSkip = bytesToSkip > 0
+            ? ResumeSkip(bytesToSkip: bytesToSkip, expectedLength: expectedLength, isSeek: isSeek)
+            : nil
         receiveStateLock.withLock {
             isSkippingReadBytes = bytesToSkip > 0
             seekBySkippingTarget = isSeek ? bytesToSkip : nil
@@ -323,12 +330,14 @@ public class RemoteAudioSource: AudioStreamSource {
 
     /// Starts watching a new stream request: once it has delivered data, a gap of `dataGapTimeout`
     /// counts as a failed request. Before its first data only URLSession's timeout applies. The
-    /// timer runs on the network queue, where the request's own failures are handled too.
+    /// timer runs on the network queue, where the request's own failures are handled too. It is a
+    /// one-shot timer: arriving data only moves `lastDataReceivedAt`, and the timer, when it fires
+    /// early, is scheduled again for the rest of the gap, so during playback it wakes up about once
+    /// per `dataGapTimeout`.
     /// - Parameter expected: The generation the open belongs to (an open after the probe); if
     ///   `close()` advanced it meanwhile, nothing is started
     /// - Returns: The request's generation, or nil when the source was closed meanwhile
     private func startDataGapWatch(ifCurrent expected: Int? = nil) -> Int? {
-        let interval = min(1, dataGapTimeout / 4)
         let timer = DispatchSource.makeTimerSource(queue: networkingClient.networkQueue)
         let started = receiveStateLock.withLock { () -> (Int, DispatchSourceTimer?)? in
             if let expected, expected != requestGeneration { return nil }
@@ -343,9 +352,10 @@ public class RemoteAudioSource: AudioStreamSource {
         }
         guard let (generation, previous) = started else { return nil }
         previous?.cancel()
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-        timer.setEventHandler { [weak self] in
-            self?.checkDataGap(generation: generation)
+        timer.schedule(deadline: .now() + dataGapTimeout)
+        timer.setEventHandler { [weak self, weak timer] in
+            guard let self, let timer else { return }
+            self.checkDataGap(generation: generation, timer: timer)
         }
         timer.resume()
         return generation
@@ -372,14 +382,22 @@ public class RemoteAudioSource: AudioStreamSource {
         return stopped.0
     }
 
-    private func checkDataGap(generation: Int) {
-        let gapTooLong = receiveStateLock.withLock { () -> Bool in
-            guard generation == requestGeneration, hasReceivedData, let lastDataReceivedAt else { return false }
+    private func checkDataGap(generation: Int, timer: DispatchSourceTimer) {
+        let remaining = receiveStateLock.withLock { () -> TimeInterval? in
+            guard generation == requestGeneration, let lastDataReceivedAt else { return nil }
+            // Before its first data only URLSession's timeout applies: look again later
+            guard hasReceivedData else { return dataGapTimeout }
             let elapsed = DispatchTime.now().uptimeNanoseconds - lastDataReceivedAt.uptimeNanoseconds
-            return Double(elapsed) / Double(NSEC_PER_SEC) >= dataGapTimeout
+            return dataGapTimeout - Double(elapsed) / Double(NSEC_PER_SEC)
+        }
+        guard let remaining else { return }
+        if remaining > 0 {
+            // Data arrived since the timer was scheduled
+            timer.schedule(deadline: .now() + remaining)
+            return
         }
         // A request opened meanwhile keeps its watch and is not retried
-        guard gapTooLong, stopDataGapWatch(ifCurrent: generation) else { return }
+        guard stopDataGapWatch(ifCurrent: generation) else { return }
         // As a URLSession timeout would: retry (or wait for the network). The reopen closes the
         // stalled request; cancelling it here would race `close()` on another queue.
         handleFailedStreamEvent(error: URLError(.timedOut))
@@ -636,7 +654,9 @@ public class RemoteAudioSource: AudioStreamSource {
     private func dropAlreadyReadBytes(of data: Data) -> Data? {
         guard var skip = resumeSkip else { return data }
         let unread = data.prefix(skip.bytesToSkip - skip.received)
-        guard Self.matches(unread, at: skip.received, known: streamHead, at: 0),
+        // A different length means different content, e.g. a file that changed on the server
+        guard length == skip.expectedLength,
+              Self.matches(unread, at: skip.received, known: streamHead, at: 0),
               Self.matches(unread, at: skip.received, known: streamTail, at: streamTailEnd - streamTail.count)
         else {
             resumeSkip = nil
@@ -840,7 +860,11 @@ public class RemoteAudioSource: AudioStreamSource {
     /// headers in between, no restructured mp4), and enough of its start is kept to check that the
     /// server sends the same content again.
     private func canSkip(to offset: Int) -> Bool {
-        !metadataStreamProcessor.canProcessMetadata
+        // Only a file, not a live stream (no `Content-Length`): a live stream that repeats the same
+        // header on every connection (Ogg Vorbis, FLAC) would pass the head check, and dropping
+        // up to the read position would wait in real time for as long as it had been played
+        length > 0
+            && !metadataStreamProcessor.canProcessMetadata
             && !shouldTryParsingIcycastHeaders
             && !mp4Restructure.dataOptimized
             && streamHead.count >= min(offset, Self.streamHeadLength)
